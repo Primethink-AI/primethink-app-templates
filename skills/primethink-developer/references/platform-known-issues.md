@@ -204,6 +204,47 @@ text instead of the picture. There is no way to point a later message at an alre
 document: `addMessage` takes text or a `FormData` of files, and re-attaching means
 re-uploading. Downscale phone captures before upload (2.2 MB each × 8 exhausts a budget fast).
 
+### PC-12 — An uploaded file has no text until its placement asks for it, and extraction is never instant
+**Severity:** HIGH · **Applies to:** any Live App that uploads a file and reads its text (API 3.6.0+)
+
+Since API 3.6.0 the platform processes a chat document only as far as its **placement** needs.
+`pt.uploadFiles(form, folder, name, attachmentMode)` defaults to `'archived'`, which stores the
+file and nothing more: the document reaches status `Ready` straight away, and
+`pt.getDocumentText` returns `{ text: null, message: "Document text not available" }` for a PDF
+or a `.docx` — permanently, because reading the text never triggers extraction. Plain-text
+files (`.txt`, `.md`, `.csv`) keep their text inline, so an app tested only with text fixtures
+passes and then fails on the first real PDF. A patent-review app told a tester that a perfectly
+good PDF "has no readable text" for exactly this reason.
+
+| `attachmentMode` | What the platform does with a PDF / DOCX |
+|---|---|
+| `'archived'` (default) | Nothing. `Ready`, no text. |
+| `'attached'` | Text only, **unless** the chat's model reads PDFs natively, in which case nothing (a PDF stays textless). Also hands the file to the agent. |
+| `'search'` | Full pipeline: text, then split and index for search. **Use this when the app reads the text.** |
+| `'context'` | Text, and the whole document is embedded in **every** agent prompt in the chat. Avoid for app uploads. |
+
+Even with the right mode, text is **not instant and not guaranteed**:
+
+- **Timing.** On dev a short PDF took ~17 s to get text in `'search'` mode; a long one takes
+  minutes. The text appears **before** the status reaches `Ready` (indexing runs after
+  extraction), so poll the text, not the status — and `pt.waitForDocumentReady` resolving
+  tells you nothing about text.
+- **Failure.** Some formats are not read at all: a legacy Word `.doc` ends in status `Error`
+  in every mode. Treat `Error`/`Failed` as final, not as "still processing".
+- **Nothing found.** A scanned PDF or an image finishes `Ready` with no or little text. That
+  is final too; say so in words that name the file type, rather than one message for all.
+- **Existing documents.** Files already uploaded `'archived'` can be upgraded without
+  re-uploading: `pt.action('set_document_status', { document_id, status: 'search' })` puts the
+  document back into processing (status returns to `Added`) and the text follows. It needs the
+  same right as changing a document's status in the chat UI, so it can 403 for some members.
+
+**Workaround:** upload with `'search'`, model each document as *reading → ready (with N
+characters) | no text | could not be read*, poll with back-off while any is reading, show that
+state beside the document rather than only when a run is refused, refuse `.doc` at selection
+time, and use a minimum text length (a few hundred characters) to tell a scan from a document.
+The reference implementation is `assist-patent-review-tool` in `primethink-live-apps`
+(`src/lib/store.js` `oneDocStatus`, `src/components/useDocReadiness.js`).
+
 ---
 
 *When a new incident produces a durable lesson, add an entry here first, then link it from
