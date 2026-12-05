@@ -220,9 +220,12 @@ export async function saveAndDownload(filename, format, mime, content, folder) {
  * (from `<input type="file">`), an array of File/Blob, or a single File/Blob.
  * @param {FileList|Array<File|Blob>|File|Blob} fileList - The file(s) to upload.
  * @param {string} [folder] - Optional destination folder.
+ * @param {string} [mode] - The attachment mode. Omitted, the platform stores the file
+ *   as 'archived' and never extracts its text, so getText() on a PDF/DOCX returns no text.
+ *   Pass 'search' when the app will read the text (platform-known-issues PC-12).
  * @returns {Promise<Object|null>} The uploadFiles result (with `documents`), or null.
  */
-export async function uploadFiles(fileList, folder) {
+export async function uploadFiles(fileList, folder, mode) {
     try {
         const p = requirePt();
         let files;
@@ -244,7 +247,7 @@ export async function uploadFiles(fileList, folder) {
             const name = (f && f.name) ? f.name : 'file';
             form.append('files', f, name);
         });
-        return await p.uploadFiles(form, folder || null);
+        return await p.uploadFiles(form, folder || null, null, mode || undefined);
     } catch (err) {
         console.error(MODULE + ' uploadFiles failed:', err);
         return null;
@@ -330,7 +333,8 @@ export async function search(query, scope = 'ALL', docIds = null) {
 }
 
 /**
- * Wait for a document to reach 'Ready' status (extracted + indexed).
+ * Wait for a document to reach 'Ready' status. 'Ready' does not mean it has text: a file
+ * uploaded 'archived' is Ready at once with none (PC-12). Poll getText() for the text.
  * @param {number|string} docId - The document id.
  * @param {Object} [opts] - { timeout=60000, rejectOnError=true }.
  * @returns {Promise<Object|null>} The ready document, or null on timeout/error.
