@@ -568,8 +568,12 @@ const response = await pt.waitForMessageReceived(result.task_id, { timeout: 1200
 const text = response.message;   // the AI text is on .message — NOT .text, NOT .content
 // response.reasoning_steps = [{ label, content }]
 
-// Silent file upload (no AI processing)
-await pt.uploadFiles(formData, 'reports/2024');
+// Silent file upload. The 4th argument decides whether the platform ever extracts text:
+// the default 'archived' stores the file only, so getDocumentText on a PDF/DOCX returns
+// text: null for good. Pass 'search' if the app reads the text, then poll for it: it takes
+// seconds to minutes, and can end with no text (a scan) or status Error (a legacy .doc) (PC-12).
+await pt.uploadFiles(formData, 'reports/2024');                    // stored, never read
+await pt.uploadFiles(formData, 'intake', null, 'search');          // text extracted in the background
 
 // Get chat members (cache at init, never call in loops)
 const members = await pt.getChatMembers();

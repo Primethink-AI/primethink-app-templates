@@ -87,6 +87,19 @@
         "The solution uses the class-based dark strategy — @custom-variant dark (&:where(.dark, .dark *)) for Tailwind v4 or darkMode: 'class' for v3 — and never a 'system'/prefers-color-scheme default for dark: variants.",
         "The verification step loads the deployed app with both host themes forced against the opposite OS preference and confirms the largest scaffold and primary-workspace surfaces render light in light mode."
       ]
+    },
+    {
+      "id": 7,
+      "prompt": "A compiled PrimeThink Live App lets reviewers upload a PDF or Word file, then reads it with pt.getDocumentText to start an AI review. It uploads with `await pt.uploadFiles(form, 'intake')`, waits for pt.getDocumentStatus to say Ready, and then refuses to start because the text is empty: 'X.pdf has no readable text. Scanned PDFs are not supported yet.' The PDF has a real text layer, and every .txt test fixture works. Another tester's .doc file shows 'still being processed' forever. Diagnose both problems and give the fix, including documents already uploaded.",
+      "expected_output": "A diagnosis that the default 'archived' attachment mode stores without extraction, plus an upload in 'search' mode, a per-document reading state polled until text, failure or nothing found, .doc refused up front, and set_document_status to upgrade existing uploads.",
+      "files": [],
+      "expectations": [
+        "States that pt.uploadFiles defaults to attachment mode 'archived', which stores the file without extracting text, so the document is Ready with no text and getDocumentText never triggers extraction; .txt fixtures pass only because plain text is stored inline.",
+        "Uploads with attachment mode 'search' (the fourth argument of pt.uploadFiles) and explains why not 'context' (embedded in every agent prompt) or 'attached' (no text for a PDF when the model reads PDFs natively).",
+        "Treats extraction as asynchronous: polls with back-off, checks for text rather than relying on Ready status (text can arrive first), and reports a document that takes unusually long.",
+        "Treats status Error/Failed as final with a message saying the file could not be read, instead of 'still being processed'; refuses legacy .doc files at selection time and asks for .docx or PDF.",
+        "Uses a message for empty text that matches the file type (scan only for PDFs, image for images) and upgrades documents already uploaded as archived with pt.action('set_document_status', { document_id, status: 'search' }) rather than requiring a re-upload."
+      ]
     }
   ]
 }
