@@ -25,6 +25,7 @@ Live Apps and Live Pages - focused full documentation from the admin and develop
 - [Tool Plugins](docs/Tool-Plugins.md)
 - [Styling with Tailwind](docs/Styling-with-Tailwind.md)
 - [Live Apps Tailwind v4](docs/Live-Apps-Tailwind-v4.md)
+- [Live Apps Branding](docs/Live-Apps-Branding.md)
 - [Live Apps Flowbite Components](docs/Live-Apps-Flowbite-Components.md)
 - [Live Apps Quill Editor](docs/Live-Apps-Quill-Editor.md)
 - [Live Pages Basic Examples](docs/Live-Pages-Basic-Examples.md)
