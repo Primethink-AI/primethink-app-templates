@@ -42,8 +42,7 @@ These come from the platform, not from taste. Breaking one is a bug, not a style
     host's CSP, may run offline, and fails silently mid-layout. `verify-dist` fails the build
     on one. The brand fonts are not yours to fetch: the page links them itself.
   - **Default:** `var(--brand-font-body)` for text and `var(--brand-font-heading)` for
-    headings (see "Branding" in `SKILL.md`); both end in the system stack, which is also
-    what you get outside the live view. Tailwind 4's `--font-sans` is already
+    headings (see "Branding" in `SKILL.md`); both end in the system stack. Tailwind 4's `--font-sans` is already
     `ui-sans-serif, system-ui, sans-serif, …`, it loads instantly and renders natively
     everywhere. Do not add a face of your own unless you can say what it buys. For numeric columns
     use the system mono stack with `tabular-nums`.

@@ -2,9 +2,9 @@
 
 ## Overview
 
-A group can set its brand once (name, logos, colors, fonts, corner radius) and every Live App in the group picks it up. PrimeThink writes the brand of the app's chat into each Live App page as it serves it, so an app that uses the brand values needs no code per customer and no rebuild when the brand changes.
+A group can set its brand once (name, logos, colors, fonts, corner radius) and every Live App in the group picks it up. PrimeThink writes the brand of the app's chat into the app's page (`app/index.html`) as it serves it, so an app that uses the brand values needs no code per customer and no rebuild when the brand changes.
 
-The app does not fetch anything. The values are already in the page, in two forms:
+The app does not fetch anything. The values are already in the page, in two forms. Only the entry page gets them: another HTML file in the app's folder, opened on its own, is served as it is, without the brand and without `pt`.
 
 - **CSS variables** named `--brand-*`, for styling.
 - **`pt.brand`**, a read-only JavaScript object, for text and for libraries that need values in code (charts, canvas).
@@ -32,7 +32,7 @@ The brand is read when the page is served. After a change, an open app shows the
 
 ### CSS variables
 
-Injected at the very start of `<head>`, in a `<style id="pt-brand">` block, so the app's own CSS can use them and can still override them.
+Injected near the start of `<head>`, ahead of the app's own styles, in a `<style id="pt-brand">` block, so the app's own CSS can use them. An app can also override one; a variable that changes in dark mode must then be overridden under `html.dark` as well, or the brand's dark value still applies there.
 
 | Variable | Holds | Changes in dark mode |
 |---|---|:---:|
@@ -83,6 +83,7 @@ If the app also changes that class itself, to follow a theme switch without a re
 How the dark values are chosen:
 
 - A brand that sets a primary, secondary or accent color, or a logo, without a dark version of it gets the same value in dark mode.
+- The same holds between levels: when a workspace or chat overrides one of those four without its dark version, its value is used in both modes, even if the group has set a dark version.
 - Background, surface, text, muted text and border keep the PrimeThink dark defaults until the brand sets their dark versions, so a light background never ends up in dark mode.
 - Status colors, the chart palette, fonts, radius, the icon and the single-color logo are the same in both modes.
 
@@ -93,7 +94,7 @@ The logo and icon values are public image URLs. Use them where they are; do not 
 - `--brand-logo` switches between the light-background and dark-background logo with the mode. In JavaScript, `pt.brand.logo` is always the light-background logo and `pt.brand.logoDark` the dark-background one.
 - The logo can be any shape. As a background image it has no size of its own, so give its box a height and a width (for example 40px by 160px) with `background-size: contain` and `background-position: left center`; the logo is scaled to fit inside. The icon is meant to be square.
 - Prefer `--brand-logo` to an `<img>`: an `<img>` needs code to choose between `pt.brand.logo` and `pt.brand.logoDark`.
-- A brand manager uploads PNG, JPEG, WebP, GIF or SVG, up to 5 MB and 25 million pixels. Bitmaps are stored as uploaded, so transparency is kept; SVGs are cleaned of scripts and external references. A brand field can also hold any `http` or `https` image URL.
+- A brand manager uploads PNG, JPEG, WebP, GIF or SVG, up to 5 MB; bitmaps also up to 25 million pixels. Bitmaps are stored as uploaded, so transparency is kept; SVGs are cleaned of scripts and external references. An image field can instead hold an `http` or `https` URL of up to 2048 characters, without spaces, quotes, brackets or semicolons.
 
 ## When Nothing Is Set
 

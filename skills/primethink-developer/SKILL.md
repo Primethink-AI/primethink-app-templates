@@ -796,7 +796,7 @@ returned `task_id` in ChatDB, and pick the reply up when it arrives or on the ne
 - Dynamic HTML apps deploy complete HTML; dynamic React apps use platform-transpiled `index.js`. Compiled React apps deploy the generated `dist/index.html` with page type **HTML**.
 - `window.pt` is injected by PrimeThink. Do not bundle `primethink.js`, add production credentials, call `pt.init()`, or install `pt` from npm.
 - **Host-controlled theme is a preserved template invariant — follow PrimeThink, not the OS.** Keep the generated bootstrap that reads `?theme=dark|light`, applies the matching class on `<html>`, and handles live `pt:theme` postMessage updates. Theme token files do not replace this bridge; if the entry point is rewritten, port and test the bridge explicitly. Use the class-based dark strategy — `@custom-variant dark (&:where(.dark, .dark *))` (Tailwind v4) or `darkMode: 'class'` (v3) — so `dark:` variants follow that class, never `prefers-color-scheme` or a `'system'` default. The bridge must read **three** sources in priority order (`?theme=` param → server-injected `light`/`dark` class on `<html>` → OS preference) because the app runs in an iframe and `location.search` does not carry the parent's query params — see "Theme Bridge — How It Works" below before touching it. Force both query themes against the opposite OS preference and dispatch the live message. In light mode the largest scaffold and primary-workspace surfaces must appear light; token/class correctness alone is insufficient. See `references/advanced-topics/live-apps/docs/Live-Apps-Tailwind-v4.md`.
-- **The brand comes from the page, never from your code.** Every Live App page is served with the chat's brand (group, overridden per workspace and per chat, PrimeThink defaults when nothing is set) as `--brand-*` CSS variables and as `pt.brand`. Use them without being asked: the primary action, links and accents take `var(--brand-primary)`, the header shows `var(--brand-logo)` and `pt.brand.name`, charts take `pt.brand.chartPalette`. Never hard-code a brand color, font, radius or name, never copy a logo into the app, and never load the brand fonts yourself — see "Branding" below.
+- **The brand comes from the page, never from your code.** The app's entry page (`app/index.html`) is served with the chat's brand (group, overridden per workspace and per chat, PrimeThink defaults when nothing is set) as `--brand-*` CSS variables and as `pt.brand`. Use them without being asked: the primary action, links and accents take `var(--brand-primary)`, the header shows `var(--brand-logo)` and `pt.brand.name`, charts take `pt.brand.chartPalette`. Never hard-code a brand color, font, radius or name, never copy a logo into the app, and never load the brand fonts yourself — see "Branding" below.
 - Escape untrusted values before dynamic `innerHTML`; React escapes text by default, so avoid `dangerouslySetInnerHTML`.
 - Never use `localStorage` for app data; use `pt.add/edit/list` (theme preference is the sole exception where documented).
 - Keep the **deployment artifact** flat. Compiled source trees may be nested, but copy only top-level `dist/` contents to `/documents/app/`.
@@ -863,8 +863,9 @@ fetch, nothing to build in, and a brand change reaches the app on its next reloa
 field list, defaults and a complete example:
 `references/advanced-topics/live-apps/docs/Live-Apps-Branding.md`.
 
-**CSS variables** (a `<style id="pt-brand">` at the start of `<head>`, so your CSS can use
-and override them):
+**CSS variables** (a `<style id="pt-brand">` ahead of your own styles in `<head>`, so your CSS can use
+them; only the entry page `app/index.html` gets them, not a second HTML file opened on its
+own):
 
 | Variable | Use |
 |---|---|
@@ -912,9 +913,10 @@ not from an inline script in your own `<head>`.
   always the light-background logo.
 - **Nothing set is not a special case.** Every variable and property is still there with the
   PrimeThink defaults, including the PrimeThink logo and icon, and nothing tells the app
-  whether a value is a default. Only the text fields are empty strings (`name`, `shortName`,
-  `tagline`, `websiteUrl`, `footerText`, `toneOfVoice`) and `logoMono` is unset: fall back
-  to the app's own title, and drop an empty tagline or footer.
+  whether a value is a default. Only the text fields and `logoMono` are empty strings
+  (`name`, `shortName`, `tagline`, `websiteUrl`, `footerText`, `toneOfVoice`), and
+  `--brand-logo-mono` is absent: fall back to the app's own title, and drop an empty tagline
+  or footer.
 - **Brand fonts are already linked by the page.** This is the one remote font that is
   allowed, and you do not add it. Set `font-family: var(--brand-font-body)` on the body and
   `var(--brand-font-heading)` on headings; both carry a system fallback stack.
