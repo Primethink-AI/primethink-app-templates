@@ -24,6 +24,7 @@ Group administration, agents, tasks, Live Apps, and Live Pages
 - [Group Management](docs/Group-Management.md)
 - [Internal Capabilities](docs/Internal-Capabilities.md)
 - [Internal Tools](docs/Internal-Tools.md)
+- [Live Apps Branding](docs/Live-Apps-Branding.md)
 - [Live Apps Flowbite Components](docs/Live-Apps-Flowbite-Components.md)
 - [Live Apps Quill Editor](docs/Live-Apps-Quill-Editor.md)
 - [Live Apps State Management](docs/Live-Apps-State-Management.md)

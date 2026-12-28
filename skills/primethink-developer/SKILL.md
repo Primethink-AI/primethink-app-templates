@@ -46,6 +46,7 @@ Based on what you're building, read the appropriate reference before writing cod
 | Compiled app or Deep1 sandbox build | `references/developer-guide/compiled-live-apps.md` and generated template `README.md` |
 | Any app, dashboard, admin panel, or tool UI | `references/developer-guide/responsive-live-apps.md` — focused structure selection, device-aware UX, anti-slop, and conditional shell patterns |
 | Before writing or restyling any UI — screens, components, or a visual pass | `references/design.md` — type scale, spacing rhythm, color restraint, Flowbite vs plain Tailwind, anti-slop |
+| Anything that shows identity: a header, logo, name, primary button, chart colors | "Branding" below + `references/advanced-topics/live-apps/docs/Live-Apps-Branding.md` — the `--brand-*` variables and `pt.brand` |
 | Anything touching a platform limit or a known library incompatibility | `references/platform-known-issues.md` — shared source of truth (also read by App Studio's gap analysis) |
 | Automated UI testing of a deployed Live App | `ui-testing/README.md` — plan-driven, deterministic Playwright runner |
 | Publishing a task or Live App project, or testing one in a chat | "Publishing and Testing Projects" below + `references/developer-guide/cli/docs/cli-reference.md` |
@@ -789,12 +790,13 @@ returned `task_id` in ChatDB, and pick the reply up when it arrives or on the ne
 - **Granular entities, never a state blob.** One `entity_name` per domain type, one row per object (`umbrella`, `booking`, `menu_item`, ...). Do NOT stuff the whole app state into a single JSON singleton: the ChatDB panel shows entities, the AI edits individual rows, and `onEntityChanged` sync works per record — a blob defeats all three. Never create entities the app does not read (seeding "display copies" next to a blob is data duplication that silently drifts).
 - **Never hand-roll PrimeThink API calls.** All data access goes through the injected `pt` global (directly or via `pt-data.js`/`ptr-hooks.js`). Do NOT invent REST endpoints (there is no `/api/chatdb/...`); do NOT `fetch` PrimeThink URLs by hand. If a helper doesn't exist in the libraries, check the references before writing any HTTP call.
 - **ChatDB works only inside the PrimeThink live view.** The `pt` runtime and its tokens exist only on the platform-served page. An app deployed to an external host (Cloudflare Pages, Netlify, ...) has NO `pt` and no way to authenticate — bundle demo data for external deploys, or keep data features live-view-only.
-- **No external font/CDN imports.** Do not `@import` Google Fonts or load libraries from CDNs in the deployed app: they break offline/filtered networks and third-party requests may hang the page. Use the system font stack, or self-host font files inside the app folder.
+- **No external font/CDN imports.** Do not `@import` Google Fonts or load libraries from CDNs in the deployed app (the brand fonts are the exception, and the page links them for you — see "Branding"): they break offline/filtered networks and third-party requests may hang the page. Use the system font stack, or self-host font files inside the app folder.
 - **flowbite-react 0.12+ has FLAT exports only — dot-notation subcomponents are the LEGACY API and render as `undefined`** (React error #130, blank page at first render). Use `ModalHeader`/`ModalBody`/`ModalFooter`, `TableHead`/`TableHeadCell`/`TableBody`/`TableRow`/`TableCell`, `ToastToggle`, `TabItem`, `AccordionPanel`, ... — NEVER `Modal.Header`, `Table.Cell`, `Toast.Toggle`. The build does NOT catch this (property access is valid JS); the crash appears only when the component first renders.
 - **Keep the template's root error boundary.** The react starters wrap `<App />` in a `RootErrorBoundary` (main.jsx / index.html) so a render error shows a readable message instead of a black page — never remove it, and keep it when restructuring the entry point.
 - Dynamic HTML apps deploy complete HTML; dynamic React apps use platform-transpiled `index.js`. Compiled React apps deploy the generated `dist/index.html` with page type **HTML**.
 - `window.pt` is injected by PrimeThink. Do not bundle `primethink.js`, add production credentials, call `pt.init()`, or install `pt` from npm.
 - **Host-controlled theme is a preserved template invariant — follow PrimeThink, not the OS.** Keep the generated bootstrap that reads `?theme=dark|light`, applies the matching class on `<html>`, and handles live `pt:theme` postMessage updates. Theme token files do not replace this bridge; if the entry point is rewritten, port and test the bridge explicitly. Use the class-based dark strategy — `@custom-variant dark (&:where(.dark, .dark *))` (Tailwind v4) or `darkMode: 'class'` (v3) — so `dark:` variants follow that class, never `prefers-color-scheme` or a `'system'` default. The bridge must read **three** sources in priority order (`?theme=` param → server-injected `light`/`dark` class on `<html>` → OS preference) because the app runs in an iframe and `location.search` does not carry the parent's query params — see "Theme Bridge — How It Works" below before touching it. Force both query themes against the opposite OS preference and dispatch the live message. In light mode the largest scaffold and primary-workspace surfaces must appear light; token/class correctness alone is insufficient. See `references/advanced-topics/live-apps/docs/Live-Apps-Tailwind-v4.md`.
+- **The brand comes from the page, never from your code.** The app's entry page (`app/index.html`) is served with the chat's brand (group, overridden per workspace and per chat, PrimeThink defaults when nothing is set) as `--brand-*` CSS variables and as `pt.brand`. Use them without being asked: the primary action, links and accents take `var(--brand-primary)`, the header shows `var(--brand-logo)` and `pt.brand.name`, charts take `pt.brand.chartPalette`. Never hard-code a brand color, font, radius or name, never copy a logo into the app, and never load the brand fonts yourself — see "Branding" below.
 - Escape untrusted values before dynamic `innerHTML`; React escapes text by default, so avoid `dangerouslySetInnerHTML`.
 - Never use `localStorage` for app data; use `pt.add/edit/list` (theme preference is the sole exception where documented).
 - Keep the **deployment artifact** flat. Compiled source trees may be nested, but copy only top-level `dist/` contents to `/documents/app/`.
@@ -852,6 +854,91 @@ Pair it with the class-based dark strategy — `@custom-variant dark (&:where(.d
 (Tailwind v4) or `darkMode: 'class'` (v3) — so `dark:` variants follow the class, never the OS.
 Verify by forcing both query themes against the opposite OS preference and dispatching a live
 `pt:theme` message.
+
+### Branding — `--brand-*` and `pt.brand`
+
+PrimeThink writes the brand of the app's chat into the page when it serves it. Each field
+resolves on its own: PrimeThink default → group → workspace → chat. There is nothing to
+fetch, nothing to build in, and a brand change reaches the app on its next reload. Full
+field list, defaults and a complete example:
+`references/advanced-topics/live-apps/docs/Live-Apps-Branding.md`.
+
+**CSS variables** (a `<style id="pt-brand">` ahead of your own styles in `<head>`, so your CSS can use
+them; only the entry page `app/index.html` gets them, not a second HTML file opened on its
+own):
+
+| Variable | Use |
+|---|---|
+| `--brand-primary` | Main action, links, current state |
+| `--brand-secondary` / `--brand-accent` | Second brand color (headers, secondary elements) / accent, used sparingly for emphasis |
+| `--brand-on-primary` / `-on-secondary` / `-on-accent` | Text color that reads on that color (black or white) |
+| `--brand-background`, `--brand-surface`, `--brand-text`, `--brand-text-muted`, `--brand-border` | Page, cards, text, secondary text, dividers |
+| `--brand-success`, `--brand-warning`, `--brand-error`, `--brand-info` | Status. Same value in both themes: check contrast on the dark surface before using one as text |
+| `--brand-chart-1` … `--brand-chart-N` | Chart series, in order (N = 1–12) |
+| `--brand-font-heading`, `--brand-font-body` | Complete `font-family` values |
+| `--brand-radius` | Corner radius, with `px` |
+| `--brand-logo`, `--brand-icon`, `--brand-logo-mono` | `url("…")` for `background-image`. `-logo-mono` exists only when set |
+
+**`pt.brand`** (frozen; every field in camelCase): `name`, `shortName`, `tagline`,
+`websiteUrl`, `footerText`, `toneOfVoice`, `logo`, `logoDark`, `icon`, `logoMono`;
+`primaryColor`, `secondaryColor`, `accentColor`, `backgroundColor`, `surfaceColor`,
+`textColor`, `mutedTextColor`, `borderColor`, each also with `Dark` appended
+(`primaryColorDark`, …); `successColor`, `warningColor`, `errorColor`, `infoColor`;
+`chartPalette` (array, never empty); `fontHeading`, `fontBody`, `cornerRadius`,
+`cornerRadiusPx`; and `cssVar(name)`, the current mode's value of `--brand-<name>`
+(`cssVar('primary')`, `cssVar('text-muted')`; `''` if there is no such variable).
+`pt.brand` is set at the end of `<head>`: read it from body, module or deferred scripts,
+not from an inline script in your own `<head>`.
+
+```html
+<header class="flex items-center gap-3 border-b border-[var(--brand-border)] bg-[var(--brand-surface)] p-4">
+  <div id="logo" role="img" class="h-8 w-32 bg-[image:var(--brand-logo)] bg-contain bg-left bg-no-repeat"></div>
+  <h1 id="title" class="font-[family-name:var(--brand-font-heading)] text-[var(--brand-text)]"></h1>
+  <button class="ml-auto rounded-[var(--brand-radius)] bg-[var(--brand-primary)] px-4 py-2 text-[var(--brand-on-primary)]">New</button>
+</header>
+<script>
+  const name = pt.brand.name || 'Task Board';          // name is '' when no brand is set
+  document.getElementById('title').textContent = name;
+  document.getElementById('logo').setAttribute('aria-label', name + ' logo');
+</script>
+```
+
+- **Light and dark need no work.** The server puts `dark` or `light` on `<html>` and
+  redeclares the variables under `html.dark`; the theme bridge keeps that same class current
+  on a live `pt:theme` switch, and the variables follow it at once. A class built on a brand
+  variable needs **no `dark:` partner**. `--brand-logo` swaps to the dark-background logo by itself. Status colors,
+  chart palette, fonts, radius and icon are the same in both modes.
+- **In JavaScript, ask for the current mode's value**: `pt.brand.cssVar('primary')`. The
+  `primaryColor` / `primaryColorDark` properties are fixed per mode; `pt.brand.logo` is
+  always the light-background logo.
+- **Nothing set is not a special case.** Every variable and property is still there with the
+  PrimeThink defaults, including the PrimeThink logo and icon, and nothing tells the app
+  whether a value is a default. Only the text fields and `logoMono` are empty strings
+  (`name`, `shortName`, `tagline`, `websiteUrl`, `footerText`, `toneOfVoice`), and
+  `--brand-logo-mono` is absent: fall back to the app's own title, and drop an empty tagline
+  or footer.
+- **Brand fonts are already linked by the page.** This is the one remote font that is
+  allowed, and you do not add it. Set `font-family: var(--brand-font-body)` on the body and
+  `var(--brand-font-heading)` on headings; both carry a system fallback stack.
+- **The logo is any shape.** A background image has no size of its own: give the box a
+  height and a width (`h-8 w-32`) with `bg-contain bg-left bg-no-repeat`, and the logo is
+  scaled to fit. Prefer it to an `<img>`, which needs code to pick `logo` or `logoDark`.
+  The icon is square: use it for avatars and small spaces, and `shortName` where the name
+  does not fit.
+- **Surfaces are the brand's too.** Page, cards, text and borders take `--brand-background`,
+  `--brand-surface`, `--brand-text`, `--brand-text-muted` and `--brand-border`, not a gray
+  scale of your own; with no brand set they are PrimeThink's neutrals. Only colors the brand
+  has no say in stay yours, such as a category color the user picked.
+- **Tailwind.** Arbitrary values as in the snippet above, or name the variables once in
+  Tailwind v4 and use plain utilities (`bg-brand-primary`, `rounded-brand`):
+  `@theme inline { --color-brand-primary: var(--brand-primary); --radius-brand: var(--brand-radius); }`.
+  Never give such a token a literal value.
+- **Charts.** `pt.brand.chartPalette[i % pt.brand.chartPalette.length]` for series `i`.
+- **Only the live view has them.** `vite preview`, a local file and an external host have no
+  `--brand-*` and no `pt.brand`. Guard code with `window.pt?.brand`, and judge the branding
+  in the deployed live view, in both themes. If the app must stay readable outside, give
+  `var()` a system color fallback (`var(--brand-surface, Canvas)`,
+  `var(--brand-text, CanvasText)`), never a brand hex.
 
 ### Project Memory (AGENTS.md + chat memo)
 
@@ -970,7 +1057,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 1. **No localStorage** — all state goes through `pt.add/edit/list` (chat database). Cross-device, persistent, AI-accessible.
 2. **Always spread on edit** — `pt.edit(id, { ...entity.data, newField: val })` or use merge mode `pt.edit(id, data, true)`.
 3. **Cache members** — call `pt.getChatMembers()` once at init, not in loops.
-4. **Dark mode** — every color must resolve in BOTH themes, and the theme must follow the host (class-based dark + `?theme=`/`pt:theme` bootstrap). The OS `prefers-color-scheme` must never override a host signal, and must never be what the `dark:` variant keys off; it is only the last resort when no host signal exists at all — see the three-source priority above. Two ways to satisfy the color requirement: a `dark:` partner on every color class, OR semantic tokens declared in an `@theme inline` block whose variables are re-bound under `.dark` — with `@theme inline` the utilities need no `dark:` variants at all. Pick one per project and hold to it.
+4. **Dark mode** — every color must resolve in BOTH themes, and the theme must follow the host (class-based dark + `?theme=`/`pt:theme` bootstrap). The OS `prefers-color-scheme` must never override a host signal, and must never be what the `dark:` variant keys off; it is only the last resort when no host signal exists at all — see the three-source priority above. Two ways to satisfy the color requirement: a `dark:` partner on every color class, OR semantic tokens declared in an `@theme inline` block whose variables are re-bound under `.dark` — with `@theme inline` the utilities need no `dark:` variants at all. Pick one per project and hold to it. Anything built on a `--brand-*` variable already satisfies it: those are re-bound under `html.dark` by the page.
 5. **XSS prevention** — always `escapeHtml()` user content before innerHTML.
 6. **Server-side filtering** — use `filters:` in `pt.list()`, not client-side `.filter()`.
 7. **Debounce saves** — 1s debounce for frequent state updates.
@@ -999,6 +1086,9 @@ live view — not by reading the code (the build passes on all of these).
   `darkMode: 'class'` (v3) AND the bootstrap that applies the `dark`/`light` class from the
   host `?theme=` param + `pt:theme` postMessage. The default must be "follow the host,"
   never `'system'`/`prefers-color-scheme`.
+- [ ] **The app is branded from the page.** No brand color, font, radius, name or logo is
+  written into the app: search the source for hex colors and logo files, and confirm the
+  primary action, header logo and name come from `--brand-*` / `pt.brand` in both themes.
 - [ ] **The visual pass follows `references/design.md`** — clear hierarchy (weight and color
   before size), a consistent spacing rhythm, every color resolving in both themes (a `dark:`
   partner on each color class, or `@theme inline` tokens re-bound under `.dark`, which need

@@ -190,6 +190,7 @@ EXACT_COPY_SECTIONS = {
             'admin/Tool-Plugins.md',
             'admin/Styling-with-Tailwind.md',
             'admin/Live-Apps-Tailwind-v4.md',
+            'admin/Live-Apps-Branding.md',
             'admin/Live-Apps-Flowbite-Components.md',
             'admin/Live-Apps-Quill-Editor.md',
             'admin/Live-Pages-Basic-Examples.md',

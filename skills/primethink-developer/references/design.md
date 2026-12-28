@@ -31,7 +31,8 @@ before building so it can be corrected cheaply.
 These come from the platform, not from taste. Breaking one is a bug, not a style.
 
 - **Every color utility carries a `dark:` counterpart** — `bg-`, `text-`, `border-`,
-  `divide-`, `ring-`, `placeholder-`. A screen that looks right in one theme and broken in
+  `divide-`, `ring-`, `placeholder-`. The exception is a class built on a `--brand-*`
+  variable, which changes with the theme by itself. A screen that looks right in one theme and broken in
   the other is unfinished. The theme follows the host, never the OS: see the theme bridge in
   `platform-known-issues.md` (KI-03) and `SKILL.md`.
 - **Class-based dark only** — `@custom-variant dark (&:where(.dark, .dark *))` (Tailwind 4).
@@ -39,10 +40,11 @@ These come from the platform, not from taste. Breaking one is a bug, not a style
 - **Fonts — three rules, not one.**
   - **Hard:** never fetch a font (or anything else) from a remote origin. It sits behind the
     host's CSP, may run offline, and fails silently mid-layout. `verify-dist` fails the build
-    on one.
-  - **Default:** the system stack. Tailwind 4's `--font-sans` is already
+    on one. The brand fonts are not yours to fetch: the page links them itself.
+  - **Default:** `var(--brand-font-body)` for text and `var(--brand-font-heading)` for
+    headings (see "Branding" in `SKILL.md`); both end in the system stack. Tailwind 4's `--font-sans` is already
     `ui-sans-serif, system-ui, sans-serif, …`, it loads instantly and renders natively
-    everywhere. Reach for it unless you can say what a custom face buys. For numeric columns
+    everywhere. Do not add a face of your own unless you can say what it buys. For numeric columns
     use the system mono stack with `tabular-nums`.
   - **Supported:** bundling via `@fontsource`, which emits flat `.woff2` files into `dist/` —
     `verify-dist`'s own failure message recommends exactly this. Import the **subsets and
@@ -120,9 +122,13 @@ interactive targets never below 44px on touch, and `max-w-*` on prose so lines s
 
 ## Color restraint
 
-A neutral gray scale, **one** accent hue, and semantic colors that mean something:
+A neutral gray scale, **one** accent hue, and semantic colors that mean something. The accent
+is the brand's: `var(--brand-primary)` with `var(--brand-on-primary)` on top, never a hue you
+picked (see "Branding" in `SKILL.md`). In short:
 
-- Neutrals carry the interface: surfaces, borders, text, table zebra.
+- Neutrals carry the interface: surfaces, borders, text, table zebra. Take them from
+  `--brand-background`, `--brand-surface`, `--brand-text`, `--brand-text-muted` and
+  `--brand-border`.
 - The accent marks the **primary action and current state** — one per view. If two things are
   accented, neither reads as primary.
 - Red / amber / green are reserved for destructive, warning and success **state**. A green
