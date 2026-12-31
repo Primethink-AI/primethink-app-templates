@@ -1,5 +1,5 @@
 // PrimeThink JavaScript Library
-// This library provides utilities for interacting with the PrimeThink API from live canvas pages
+// This library provides utilities for interacting with the PrimeThink API from live app pages
 
 (function() {
   'use strict';
@@ -16,6 +16,24 @@
     documentChangedListeners: [], // Array of {callback, options, unsubscribe} for document change events
     documentReadyListeners: {}, // Map of document_id -> array of {callback, unsubscribe} for waiting on specific documents
     entityChangedListeners: [], // Array of {callback, options, unsubscribe} for entity change events
+
+    // --- Token refresh state (see the TOKEN REFRESH section below) ---
+    _initGeneration: 0,      // bumped by init(); stale async work is discarded
+    _tokenGeneration: 0,     // bumped whenever the token pair changes
+    _tokensMintedAt: null,   // when the pair this page holds was issued
+    _refreshInFlight: null,  // the single in-flight refresh promise
+    _refreshFailures: 0,     // consecutive failed refreshes, to stop trying
+    _socketRefreshes: 0,     // refreshes spent on the current socket outage
+    _hostOrigin: null,       // the embedder we may accept tokens from
+    _hostAnnounced: false,   // whether it identified itself via setHostOrigin()
+    _hostTokenListener: null,
+    _pendingHostRequest: null,
+    _lastRefreshAttempt: 0,
+    _refreshBlockedUntil: 0,
+    _socketRetryAttempt: 0,
+    _socketRetryTimer: null,
+    _visibilityHooked: false,
+    _proactiveTimer: null,
 
     /**
      * Initialize the library with chat UUID, CSRF token, and scoped token
@@ -34,6 +52,31 @@
         csrfTokenLength: csrfToken?.length,
         scopedTokenLength: scopedToken?.length
       });
+
+      // The pair was minted by the request that served this page, so "now" is
+      // its issue time to within the page load. Used to rotate before the 24h
+      // TTL rather than waiting to be refused.
+      // A second init() means a different chat, or a different user in the same
+      // chat. Anything already in flight belongs to the previous one: a mint
+      // resolving afterwards would otherwise install the OLD chat's credentials
+      // on the NEW one, and every REST call would then fail authentication.
+      this._initGeneration += 1;
+      this._tokenGeneration += 1;
+      this._refreshInFlight = null;
+      this._pendingHostRequest = null;
+      this._lastRefreshAttempt = 0;
+      this._socketRefreshes = 0;
+      this._socketRetryAttempt = 0;
+      if (this._socketRetryTimer) {
+        clearTimeout(this._socketRetryTimer);
+        this._socketRetryTimer = null;
+      }
+
+      this._tokensMintedAt = Date.now();
+      this._refreshFailures = 0;
+      this._hostOrigin = this._detectHostOrigin();
+      this._listenForHostTokens();
+      this._scheduleProactiveRefresh();
 
       // Auto-connect to Socket.IO if the client library is available
       // (i.e. when running as a standalone live page, not inside Flutter)
@@ -65,10 +108,11 @@
       }
 
       var self = this;
+
       var socketEvents = [
         'message', 'stream_partial_token', 'stream_reasoning_token',
         'stream_completed', 'stream_cancelled', 'stream_error',
-        'chat', 'chat_field_changed', 'chat_canvas_changed',
+        'chat', 'chat_field_changed',
         'subchats', 'notification', 'unread_messages',
         'document_change', 'chat_db_updated', 'collection_db_updated', 'reaction'
       ];
@@ -85,7 +129,11 @@
       // away the client reconnects and re-joins below. This matches what the
       // Flutter client has always done (socket_io.service.dart).
       var socketOpts = {
-        auth: { token: this.scopedToken },
+        // A callback, not a fixed object: socket.io re-reads it on every
+        // connection attempt, so a refreshed token reaches the next handshake
+        // without anyone reaching into socket.auth. Without this the page
+        // reconnects for ever with the credential it was born with.
+        auth: function(cb) { cb({ token: self.scopedToken }); },
         transports: ['websocket']
       };
       // When basePath is set (e.g. '/proxy'), use it as Socket.IO path prefix
@@ -98,6 +146,11 @@
 
       this._socket.on('connect', function() {
         console.log('PrimeThink: Socket.IO connected');
+        // Only a working connection clears the budget. Clearing it on a
+        // successful *mint* instead is how a token the server keeps refusing
+        // would rotate for ever.
+        self._socketRefreshes = 0;
+        self._socketRetryAttempt = 0;
         self._socket.emit('join', { chatUuid: self.chatId });
       });
 
@@ -107,6 +160,7 @@
 
       this._socket.on('connect_error', function(err) {
         console.error('PrimeThink: Socket.IO connection error:', err.message);
+        self._handleSocketRefusal(err);
       });
 
       // Forward all server events through receiveSocketEvent
@@ -115,6 +169,79 @@
           self.receiveSocketEvent(eventName, data);
         });
       });
+    },
+
+    /**
+     * Decide what a refused handshake deserves.
+     *
+     * socket.io-client does not retry a server-side refusal: it calls destroy()
+     * before emitting connect_error, so the socket is dead for good after one
+     * rejection unless we reconnect by hand.
+     *
+     * The decision is made on the server's own code, never on socket.active.
+     * active is !!this.subs and is cleared on EVERY refusal, so an unreachable
+     * Redis (reported as server_error) looks exactly like an expired token;
+     * refreshing on it would have every live app in the fleet minting at once
+     * during an incident.
+     * @private
+     */
+    _handleSocketRefusal: function(err) {
+      var self = this;
+      if (this._socket && this._socket.active) return; // transport blip: the manager retries
+
+      var code = (err && err.data && typeof err.data.code === 'string') ? err.data.code : null;
+      var refreshable = code === 'scoped_token_invalid' || code === 'jwt_expired' || code === 'jwt_invalid';
+
+      if (refreshable && this._socketRefreshes < this._MAX_SOCKET_REFRESHES) {
+        this._refreshTokens().then(function(ok) {
+          // null means declined (cooldown or backoff pause), not attempted. The
+          // budget is for "a new token did not help"; spending it on a refresh
+          // that never ran leaves the socket retrying with the dead token and
+          // no attempts left.
+          // Only an actual replacement spends the budget. null is "declined"
+          // and false is "the mint failed" — a 429 or 503 is not evidence that
+          // a new token would be refused, and charging it left the socket
+          // reconnecting with the dead one and no attempts left.
+          if (ok !== true) {
+            self._scheduleSocketRetry();
+            return;
+          }
+          self._socketRefreshes += 1;
+          if (self._socket) self._socket.connect();
+        });
+        return;
+      }
+      // An unknown code (including an API older than the codes, which sends no
+      // data at all) backs off rather than rotating.
+      this._scheduleSocketRetry();
+    },
+
+    /** Backoff ladder for a refusal a new token cannot fix. @private */
+    _SOCKET_RETRY_DELAYS_MS: [5000, 5000, 10000, 30000, 60000, 300000],
+
+    /**
+     * Reconnect later, holding at the longest delay rather than ever stopping.
+     *
+     * Stopping would be this file's own bug on a timer: socket.io will not
+     * reconnect a refused socket by itself, so once we stop, nothing else ever
+     * calls connect() and realtime is dead until the page reloads. A Redis
+     * incident outlasting the ladder would do that to every live app at once.
+     *
+     * The delay is jittered so a fleet coming out of an incident does not
+     * reconnect in lockstep.
+     * @private
+     */
+    _scheduleSocketRetry: function() {
+      var self = this;
+      var attempt = this._socketRetryAttempt || 0;
+      var delays = this._SOCKET_RETRY_DELAYS_MS;
+      var base = delays[Math.min(attempt, delays.length - 1)];
+      this._socketRetryAttempt = attempt + 1;
+      if (this._socketRetryTimer) clearTimeout(this._socketRetryTimer);
+      this._socketRetryTimer = setTimeout(function() {
+        self._socketRetryTimer = null;
+        if (self._socket) self._socket.connect();
+      }, Math.round(base * (0.5 + Math.random())));
     },
 
     /**
@@ -151,6 +278,498 @@
      */
     _getUrl: function(endpoint) {
       return this.basePath + endpoint;
+    },
+
+    /**
+     * URL for displaying or downloading a stored document.
+     *
+     * Every image-bearing Live App needs this, and until now every one of them
+     * reached into `pt._getUrl('/api/v1/documents/uuid/<uuid>/download/stream')`
+     * — a private method, in apps that the skill tells never to hardcode API
+     * paths. This is the same URL, supported.
+     *
+     * Use it directly as an `<img src>` or `<a href>`.
+     *
+     * Download URLs are **signed and expiring** now (ISO-019). The signing key
+     * is server-side, so this cannot build the final URL itself — and it could
+     * not fetch one either, because it has to return a string synchronously for
+     * a template to use. So it returns a chat-scoped endpoint that mints the
+     * signature and redirects to it. The browser follows the redirect for you.
+     *
+     * That endpoint lives under `/api/v1/live/<chatId>/`, which is where the
+     * live app's HttpOnly cookies are scoped, so a browser subresource request
+     * authenticates it with no help from this code.
+     *
+     * The uuid is no longer a bearer capability: the endpoint checks that this
+     * chat can see the document (its own files, its workspace's, an attached
+     * collection's) and that you are in the chat. The URL it redirects to
+     * expires, so treat one you have captured as perishable rather than secret.
+     *
+     * Get the uuid from a file upload's response:
+     *   const { uuid } = result.attachments[0].document;
+     *
+     * @param {string} documentUuid - The document's uuid (NOT its integer id).
+     * @returns {string} URL that redirects to a signed download.
+     */
+    documentUrl: function(documentUuid) {
+      if (!documentUuid || typeof documentUuid !== 'string') {
+        throw new Error('documentUrl(documentUuid): documentUuid must be a non-empty string');
+      }
+      var encoded = encodeURIComponent(documentUuid);
+      if (!this.chatId) {
+        // pt.init was never called, so there is no chat to scope the signature
+        // to and no cookie to authenticate with. The global route still serves
+        // a caller that can sign or send a header; it will refuse this.
+        console.warn(
+          'pt.documentUrl(): pt.chatId is not set, so no signed URL can be ' +
+          'minted. Falling back to the unsigned /api/v1/documents URL, which ' +
+          'the server refuses - call pt.init() first.'
+        );
+        return this._getUrl('/api/v1/documents/uuid/' + encoded + '/download/stream');
+      }
+      return this._getUrl(
+        '/api/v1/live/' + encodeURIComponent(this.chatId) +
+        '/documents/uuid/' + encoded + '/signed-url'
+      );
+    },
+
+    // ============================================================================
+    // TOKEN REFRESH
+    // ============================================================================
+    //
+    // A live page is handed a CSRF token and a scoped token, minted together by
+    // the request that served it and sharing one 24h TTL. Nothing here refreshed
+    // them, so an app open longer than a day — a kiosk, a wall dashboard, the
+    // app-runner in single-app mode — lost everything at once:
+    //
+    //   * the Socket.IO handshake is refused on the next reconnect, and
+    //     socket.io-client does NOT retry a server-side refusal (it calls
+    //     destroy() before emitting connect_error), so realtime dies silently
+    //     and for good;
+    //   * every pt.* REST call starts failing the CSRF/scoped check;
+    //   * app/ folder assets fail too, on cookies this code cannot even see.
+    //
+    // The page cannot mint its own replacement: the expired pair is all it
+    // holds. So a replacement has to be authorised by a durable credential,
+    // which lives in one of two places depending on how the app was loaded.
+
+    /** Minimum gap between refreshes, so a failing server cannot be hammered. */
+    _REFRESH_COOLDOWN_MS: 10000,
+
+    /**
+     * How long to wait for the host to answer a token request. It sits in the
+     * critical path of the REST call that triggered the refresh, but only for a
+     * host that has opted in (setHostOrigin, or a native bridge) and so is
+     * expected to answer — and answering means a network round-trip to mint.
+     * 1.5s timed out on a slow mobile link before the mint came back, which
+     * turned every refresh into a failure the host had already paid for.
+     */
+    _HOST_TOKEN_TIMEOUT_MS: 5000,
+
+    /**
+     * Name of the JavaScript channel a native webview host (the Flutter mobile
+     * app) registers. Such a page is the top-level document — there is no
+     * parent to postMessage — so the request goes through the channel instead,
+     * and the host answers by posting the usual pt-token reply to this window.
+     */
+    _NATIVE_HOST_BRIDGE: 'PrimethinkLiveAppHost',
+
+    /**
+     * Consecutive failures after which refreshing pauses. Deliberately a pause
+     * and not a stop: a counter that never decays is a permanent wedge, and the
+     * host being unreachable for half a minute around the 24h mark would leave
+     * the page as dead as it was before this code existed.
+     */
+    _MAX_REFRESH_FAILURES: 3,
+
+    /** How long that pause lasts before another attempt is allowed. */
+    _REFRESH_BACKOFF_MS: 60000,
+
+    /** Deadline for a mint request, so one that hangs cannot wedge the rest. */
+    _MINT_TIMEOUT_MS: 10000,
+
+    /** Refreshes allowed per socket outage, before backing off instead. */
+    _MAX_SOCKET_REFRESHES: 2,
+
+    /** Rotate this long after minting — comfortably inside the server's 24h. */
+    _PROACTIVE_REFRESH_MS: 23 * 60 * 60 * 1000,
+
+    /** Retry interval after a failed proactive rotation. */
+    _PROACTIVE_RETRY_MS: 5 * 60 * 1000,
+
+    /**
+     * The origin of the page embedding us, if any, captured once at init.
+     *
+     * Only this origin may hand us tokens. Without the check, any frame that
+     * can reach ours could post its own scoped token and we would adopt it —
+     * session fixation, where the app then reads and writes as the attacker's
+     * user.
+     * @private
+     */
+    _detectHostOrigin: function() {
+      if (window.parent === window) return null; // not embedded
+      // ancestorOrigins is the browser's own answer and survives a referrer
+      // policy that strips the referrer; not available everywhere, hence the
+      // fallback below.
+      try {
+        var ancestors = window.location.ancestorOrigins;
+        if (ancestors && ancestors.length) {
+          var immediate = ancestors[0];
+          if (immediate && immediate !== 'null') return immediate;
+        }
+      } catch (e) { /* not supported: fall through */ }
+      try {
+        if (document.referrer) return new URL(document.referrer).origin;
+      } catch (e) { /* malformed referrer: fall through */ }
+      // A blob: document inherits its *creator's* origin and carries no
+      // referrer, so there is nothing to infer. Leaving this null means the
+      // host must announce itself with setHostOrigin() before it can deliver.
+      return null;
+    },
+
+    /**
+     * Declare which origin may supply replacement tokens.
+     * Call before pt.init() when the embedder is on an origin this page cannot
+     * infer (a blob: document has no referrer).
+     * @param {string} origin - e.g. 'https://apps.example.com'
+     */
+    setHostOrigin: function(origin) {
+      try {
+        this._hostOrigin = new URL(origin).origin;
+        this._hostAnnounced = true;
+      } catch (e) {
+        console.error('PrimeThink: ignoring malformed host origin', origin);
+      }
+    },
+
+    /**
+     * Accept token deliveries from the embedder.
+     *
+     * Deliberately strict, and only ever while a request of ours is
+     * outstanding: the reply must come from our own parent, carry the exact
+     * request id we generated, and — when we know the host origin — come from
+     * it. An unsolicited "here are some tokens" message is ignored.
+     * @private
+     */
+    _listenForHostTokens: function() {
+      if (this._hostTokenListener) return;
+      var self = this;
+      this._hostTokenListener = function(event) {
+        var data = event && event.data;
+        if (!data || data.source !== 'primethink-live-app-host' || data.type !== 'pt-token') return;
+        var pending = self._pendingHostRequest;
+        if (!pending || data.requestId !== pending.requestId) return;
+        if (event.source !== window.parent) return;
+        if (self._hostOrigin && event.origin !== self._hostOrigin) {
+          console.warn('PrimeThink: ignoring tokens from unexpected origin', event.origin);
+          return;
+        }
+        pending.resolve(data);
+      };
+      window.addEventListener('message', this._hostTokenListener);
+    },
+
+    /**
+     * The native host's channel, when this page is a top-level webview whose
+     * host registered one. Only ever at the top level: an embedded page talks
+     * to its embedder by postMessage, and a frame inside the app must not be
+     * able to route around that.
+     * @private
+     */
+    _nativeHostBridge: function() {
+      if (window.parent !== window) return null;
+      var bridge = null;
+      try {
+        bridge = window[this._NATIVE_HOST_BRIDGE];
+      } catch (e) { /* inaccessible: no bridge */ }
+      return (bridge && typeof bridge.postMessage === 'function') ? bridge : null;
+    },
+
+    /**
+     * Ask the host for a fresh pair.
+     *
+     * Embedded: postMessage to the parent. Top-level native webview: the host's
+     * JavaScript channel. Either way the reply arrives as a 'message' event on
+     * this window and goes through the same checks in _listenForHostTokens —
+     * for the native host it is posted to this window by the host itself, so
+     * event.source is this window, which at the top level is window.parent.
+     *
+     * The request carries no credential, so it is safe to broadcast when the
+     * host origin is unknown; the reply is what is guarded, above.
+     * @private
+     * @returns {Promise<object|null>}
+     */
+    _requestTokensFromHost: function(timeoutMs) {
+      var bridge = this._nativeHostBridge();
+      if (!bridge) {
+        if (window.parent === window) return Promise.resolve(null);
+        // Only ask an embedder that has identified itself. Without this the
+        // hop costs its full timeout on every refresh in a deployment whose
+        // host does not implement the protocol — and that timeout sits in the
+        // critical path of a REST call, so a failing 403 would take seconds
+        // longer to come back than it did before any of this existed.
+        // _hostAnnounced, not _hostOrigin: detecting who the parent IS says
+        // nothing about whether it speaks this protocol. Inferring opt-in from
+        // a referrer makes every ordinary iframe pay the timeout on a refresh.
+        // A native bridge needs no announcement: only the host can register it.
+        if (!this._hostAnnounced) return Promise.resolve(null);
+      }
+      var self = this;
+      var requestId = (window.crypto && window.crypto.randomUUID)
+        ? window.crypto.randomUUID()
+        : String(Date.now()) + ':' + String(Math.random());
+
+      return new Promise(function(resolve) {
+        var done = false;
+        var finish = function(value) {
+          if (done) return;
+          done = true;
+          self._pendingHostRequest = null;
+          resolve(value);
+        };
+        self._pendingHostRequest = { requestId: requestId, resolve: finish };
+        // A host that never answers must not wedge the whole refresh path.
+        setTimeout(function() { finish(null); }, timeoutMs || self._HOST_TOKEN_TIMEOUT_MS);
+        var request = {
+          source: 'primethink-live-app',
+          type: 'pt-token-request',
+          requestId: requestId,
+          chatId: self.chatId
+        };
+        try {
+          if (bridge) {
+            // Channels carry strings only.
+            bridge.postMessage(JSON.stringify(request));
+          } else {
+            window.parent.postMessage(request, self._hostOrigin || '*');
+          }
+        } catch (e) {
+          finish(null);
+        }
+      });
+    },
+
+    /**
+     * Mint a pair directly, using the api key this page was opened with.
+     *
+     * The app-runner's `direct` strategy navigates the iframe to
+     * {API}/api/v1/live/{chat}?api_key=..., so the credential is sitting in our
+     * own URL and no host round-trip is needed. Sent as a header rather than
+     * repeated in the query, so it stays out of access logs.
+     * @private
+     * @returns {Promise<object|null>}
+     */
+    _mintTokensWithApiKey: function() {
+      var apiKey = null;
+      var shareToken = null;
+      try {
+        var query = new URLSearchParams(window.location.search);
+        apiKey = query.get('api_key');
+        // A share visitor's page: the share session cookie is the credential,
+        // and the link it belongs to rides along (see visitor_auth.py).
+        shareToken = query.get('share');
+      } catch (e) { /* opaque location: no key available */ }
+      if (!apiKey && !shareToken) return Promise.resolve(null);
+
+      var self = this;
+      // Bounded: a request that never settles would hold _refreshInFlight for
+      // ever, blocking REST recovery, the host fallback and every later
+      // rotation. AbortController where available, a timeout race otherwise.
+      var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timer = setTimeout(function() {
+        if (controller) controller.abort();
+      }, this._MINT_TIMEOUT_MS);
+
+      var mintPath = '/api/v1/live/' + this.chatId + '/socket-token' +
+        (apiKey ? '' : '?share=' + encodeURIComponent(shareToken));
+      var request = fetch(this._getUrl(mintPath), {
+        method: 'POST',
+        headers: apiKey ? { 'Authorization': 'Token ' + apiKey } : {},
+        credentials: 'include',
+        signal: controller ? controller.signal : undefined
+      }).then(function(response) {
+        // 429 and 503 carry Retry-After; honour it rather than retrying into a
+        // limiter that has already said no.
+        if (response.status === 429 || response.status === 503) {
+          var after = parseInt(response.headers && response.headers.get('Retry-After'), 10);
+          if (!isNaN(after) && after > 0) self._refreshBlockedUntil = Date.now() + (after * 1000);
+          return null;
+        }
+        if (!response.ok) return null;
+        return response.json();
+      }).catch(function() { return null; });
+
+      var deadline = new Promise(function(resolve) {
+        setTimeout(function() { resolve(null); }, self._MINT_TIMEOUT_MS);
+      });
+
+      return Promise.race([request, deadline]).then(function(pair) {
+        clearTimeout(timer);
+        return pair;
+      });
+    },
+
+    /**
+     * Obtain a fresh token pair and adopt it.
+     *
+     * One refresh at a time — a socket rejection and a REST 403 routinely land
+     * together, and two mints racing would leave the later response overwriting
+     * the earlier one's cookies. Returns the same promise to every caller.
+     * @private
+     * @returns {Promise<boolean|null>} true when replaced, false when the attempt
+     *   failed, null when it was declined without being attempted (cooldown or
+     *   post-failure pause). Callers with budgets of their own must not spend
+     *   one on null.
+     */
+    _refreshTokens: function() {
+      if (this._refreshInFlight) return this._refreshInFlight;
+
+      var now = Date.now();
+      var sinceLast = this._lastRefreshAttempt ? (now - this._lastRefreshAttempt) : Infinity;
+      // Paused after repeated failures, but the pause expires: the host may
+      // simply have been mid-deploy. Returning null (not false) tells the caller
+      // this was declined rather than attempted, so it does not spend a budget
+      // of its own on it.
+      var paused = this._refreshFailures >= this._MAX_REFRESH_FAILURES
+        && sinceLast < this._REFRESH_BACKOFF_MS;
+      // The server asked us to wait (429/503 Retry-After); waiting is the point.
+      if (this._refreshBlockedUntil && now < this._refreshBlockedUntil) return Promise.resolve(null);
+      if (paused || sinceLast < this._REFRESH_COOLDOWN_MS) return Promise.resolve(null);
+      if (this._refreshFailures >= this._MAX_REFRESH_FAILURES) {
+        this._refreshFailures = 0; // the pause elapsed; let it try again
+      }
+      this._lastRefreshAttempt = now;
+
+      var self = this;
+      var generation = this._initGeneration;
+      // Own api key first: it needs no host, no round-trip and no postMessage.
+      var promise = this._mintTokensWithApiKey()
+        .then(function(pair) { return pair || self._requestTokensFromHost(); })
+        .then(function(pair) {
+          if (generation !== self._initGeneration) {
+            // init() ran again while this was in flight: these credentials
+            // belong to a chat/user this page is no longer showing.
+            return false;
+          }
+          if (!pair || !pair.csrf_token || !pair.scoped_token) {
+            self._refreshFailures += 1;
+            console.warn('PrimeThink: could not refresh live app tokens');
+            // Re-arm soon: the 23h timer is otherwise armed only on success, so
+            // one transient failure would remove proactive cover entirely and
+            // leave the 24h cliff to the reactive path.
+            self._scheduleProactiveRefresh(self._PROACTIVE_RETRY_MS);
+            return false;
+          }
+          self.csrfToken = pair.csrf_token;
+          self.scopedToken = pair.scoped_token;
+          self._tokenGeneration += 1;
+          self._tokensMintedAt = Date.now();
+          self._refreshFailures = 0;
+          self._scheduleProactiveRefresh();
+          console.log('PrimeThink: live app tokens refreshed');
+          return true;
+        })
+        .catch(function(error) {
+          self._refreshFailures += 1;
+          console.warn('PrimeThink: token refresh failed', error);
+          self._scheduleProactiveRefresh(self._PROACTIVE_RETRY_MS);
+          return false;
+        })
+        .then(function(ok) {
+          // Only if this promise still owns the slot. A mint left over from
+          // before an init() settles late, and clearing unconditionally would
+          // free the *current* refresh's slot — the next caller would then see
+          // nothing in flight, hit the cooldown and be told "declined" while a
+          // valid pair was seconds away.
+          if (self._refreshInFlight === promise) self._refreshInFlight = null;
+          return ok;
+        });
+
+      this._refreshInFlight = promise;
+      return promise;
+    },
+
+    /**
+     * Rotate before the server refuses us, rather than after.
+     *
+     * The reactive path cannot cover everything: a socket that never drops is
+     * never re-authenticated, so an always-connected kiosk would keep realtime
+     * while its REST calls quietly started failing. Timers are throttled in
+     * background tabs, hence the visibilitychange check for an overdue pair.
+     * @private
+     */
+    _scheduleProactiveRefresh: function(delayMs) {
+      var self = this;
+      if (this._proactiveTimer) clearTimeout(this._proactiveTimer);
+      this._proactiveTimer = setTimeout(function() {
+        self._proactiveTimer = null;
+        self._refreshTokens();
+      }, delayMs || this._PROACTIVE_REFRESH_MS);
+
+      if (!this._visibilityHooked) {
+        this._visibilityHooked = true;
+        document.addEventListener('visibilitychange', function() {
+          if (document.visibilityState !== 'visible') return;
+          if (!self._tokensMintedAt) return;
+          if ((Date.now() - self._tokensMintedAt) >= self._PROACTIVE_REFRESH_MS) {
+            self._refreshTokens();
+          }
+        });
+      }
+    },
+
+    /**
+     * fetch() with the live app tokens attached, retried once after a refresh
+     * if the server says the pair has expired.
+     *
+     * Only the two "invalid or expired" details trigger a refresh: a 403 for a
+     * chat you cannot reach, or a missing header, is not fixed by new tokens
+     * and must not spend the budget.
+     * @private
+     */
+    _liveFetch: function(url, init) {
+      var self = this;
+      var sentWithGeneration = this._tokenGeneration;
+      var send = function() {
+        sentWithGeneration = self._tokenGeneration;
+        // Normalised through Headers rather than Object.assign: spreading a
+        // Headers instance copies nothing, which would silently drop both the
+        // caller's Content-Type and, on the next refactor, the auth headers.
+        var headers = new Headers((init && init.headers) || undefined);
+        headers.set('X-CSRF-Token', self.csrfToken);
+        headers.set('X-Scoped-Token', self.scopedToken);
+        return fetch(url, Object.assign({}, init, { headers: headers }));
+      };
+
+      return send().then(function(response) {
+        if (response.status !== 403) return response;
+        return self._isExpiredTokenResponse(response).then(function(expired) {
+          if (!expired) return response;
+          // Someone else already rotated while this request was in flight — a
+          // socket refusal and a REST 403 arrive together at the 24h mark. Just
+          // replay with what we now hold; asking for another mint would be
+          // declined by the cooldown and the caller would get its stale 403
+          // back even though valid tokens were sitting right there.
+          if (self._tokenGeneration !== sentWithGeneration) return send();
+          return self._refreshTokens().then(function(refreshed) {
+            return refreshed === true ? send() : response;
+          });
+        });
+      });
+    },
+
+    /**
+     * Whether a 403 is the server telling us the token pair is dead.
+     * Reads a clone so the caller still gets an unread body.
+     * @private
+     */
+    _isExpiredTokenResponse: function(response) {
+      return response.clone().json().then(function(body) {
+        var detail = body && body.detail;
+        if (typeof detail !== 'string') return false;
+        return detail === 'Invalid or expired CSRF token'
+          || detail === 'Invalid or expired scoped token';
+      }).catch(function() { return false; });
     },
 
     // ============================================================================
@@ -747,10 +1366,16 @@
      *
      * @example
      * // Only listen for 'Ready' status
-     * pt.onDocumentChanged((doc) => {
-     *   console.log(`${doc.name} is now ready for RAG search`);
-     *   const text = await pt.getDocumentText(doc.id);
-     *   processDocument(text);
+     * pt.onDocumentChanged(async (doc) => {
+     *   console.log(`${doc.name} is now Ready`);
+     *   // Ready is not "has text" (archived files are stored without extraction).
+     *   // The callback is not awaited: handle failures here.
+     *   try {
+     *     const { text } = await pt.waitForDocumentText(doc.id);
+     *     processDocument(text);
+     *   } catch (error) {
+     *     console.error(`Could not read ${doc.name}:`, error.message);
+     *   }
      * }, { status: 'Ready' });
      *
      * @example
@@ -861,9 +1486,13 @@
     /**
      * Wait for a document to reach 'Ready' status
      *
-     * Returns a Promise that resolves when the document is fully processed,
-     * text extracted, and indexed for RAG search. Useful after uploading files
-     * when you need to wait before accessing the extracted text.
+     * Returns a Promise that resolves when the document has been processed as far
+     * as its role in the chat (attachmentMode) needs.
+     *
+     * 'Ready' does NOT mean the text is available: an 'archived' document (the
+     * uploadFiles / saveDocument default) is Ready as soon as it is stored, with no
+     * text extracted. To read a document's text, call pt.waitForDocumentText()
+     * (or pt.getDocumentText() and handle its 'processing' answer) instead.
      *
      * @param {number} documentId - The document ID to wait for
      * @param {object} options - Optional configuration
@@ -878,10 +1507,10 @@
      *
      * try {
      *   const doc = await pt.waitForDocumentReady(docId);
-     *   console.log('Document ready! Text size:', doc.extracted_text_size);
+     *   console.log('Document ready:', doc.id);
      *
-     *   // Now safe to get the extracted text
-     *   const text = await pt.getDocumentText(docId);
+     *   // Ready is not "has text": wait for the text itself
+     *   const { text } = await pt.waitForDocumentText(docId);
      *   console.log('Extracted text:', text);
      * } catch (error) {
      *   console.error('Document processing failed:', error.message);
@@ -907,7 +1536,7 @@
      *   const doc = await pt.waitForDocumentReady(docId, { timeout: 30000 });
      *   processDocument(doc);
      * } catch (error) {
-     *   if (error.message.includes('timeout')) {
+     *   if (error.message.toLowerCase().includes('timeout')) {
      *     showMessage('Document is taking longer than expected...');
      *     // Could retry or show manual refresh option
      *   } else {
@@ -1393,9 +2022,10 @@
      * Execute an action on the server
      * @param {string} actionName - The name of the action to execute
      * @param {object} actionParams - Parameters to pass to the action
+     * @param {Array<File|Blob>|FileList} [files] - Optional files sent with the action as `files` parts
      * @returns {Promise<object>} The response from the server
      */
-    action: async function(actionName, actionParams = {}) {
+    action: async function(actionName, actionParams = {}, files = []) {
       if (!this.chatId || !this.csrfToken || !this.scopedToken) {
         console.error('pt.action validation failed:', {
           hasChatId: !!this.chatId,
@@ -1414,17 +2044,14 @@
           action: actionName,
           params: actionParams
         }));
+        for (const file of Array.from(files || [])) {
+          formData.append('files', file, file.name || 'file');
+        }
 
-        const headers = {
-          'X-CSRF-Token': this.csrfToken,
-          'X-Scoped-Token': this.scopedToken
-          // Don't set Content-Type - browser will set it automatically with boundary for multipart/form-data
-        };
-        console.log('Request headers:', headers);
-
-        const response = await fetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
+        // Content-Type is deliberately unset: the browser adds it with the
+        // multipart boundary. _liveFetch attaches the auth headers.
+        const response = await this._liveFetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
           method: 'POST',
-          headers: headers,
           body: formData
         });
 
@@ -1573,12 +2200,17 @@
      * @param {object} options - Filter options
      * @param {string[]} options.entityNames - Array of entity names to filter (e.g., ['user', 'product'])
      * @param {object} options.filters - JSON field filters with operator support
-     * @param {number} options.limit - Maximum number of results (offset-based pagination)
+     * @param {number} options.limit - Maximum number of results (offset-based pagination). Default 100, max 1000
      * @param {number} options.offset - Number of results to skip (offset-based pagination)
      * @param {number} options.page - Page number for page-based pagination (1-indexed)
-     * @param {number} options.pageSize - Items per page for page-based pagination
+     * @param {number} options.pageSize - Items per page for page-based pagination (max 1000)
      * @param {boolean} options.returnMetadata - If true, returns {entities, count, pagination} instead of just entities array
      * @returns {Promise<object[]|object>} Array of entities, or object with metadata if returnMetadata=true
+     *
+     * Row limits: one call returns at most 1000 rows, and only the newest 100
+     * when no limit/page is given. A larger limit is clamped to 1000. To read
+     * more, use returnMetadata and page while pagination.has_more is true
+     * (pagination.next_offset is the offset of the next page).
      *
      * Filter operators:
      * - Exact match: {status: 'active'}
@@ -1680,6 +2312,16 @@
      * console.log(result.entities);  // Array of tasks
      * console.log(result.count);     // Number of tasks returned
      * console.log(result.pagination.has_more);  // true if more pages available
+     *
+     * @example
+     * // Load every matching row, 500 at a time
+     * const all = [];
+     * let offset = 0;
+     * while (offset !== null) {
+     *   const page = await pt.list({ entityNames: ['task'], limit: 500, offset, returnMetadata: true });
+     *   all.push(...page.entities);
+     *   offset = page.pagination.next_offset;
+     * }
      */
     list: async function(options = {}) {
       const response = await this.action('list', {
@@ -2043,6 +2685,138 @@
     },
 
     /**
+     * Who the current user is to this app, for rendering the right view.
+     * The server enforces access on every call; never rely on this to hide data.
+     *
+     * @returns {Promise<object>} Access description:
+     * - principalType: "owner" | "member" | "registered" | "guest" | "anonymous"
+     * - role: the app role from the manifest (null when the app declares none)
+     * - mode: "internal" (not through a link) | "full" | "role_view" | "sub_chat"
+     * - llm: whether this user may use the AI here
+     * - shareId: the link the user came through (null when internal)
+     * - canInvite: app roles this user may give through invites
+     * - user: { id, name, email } (email only when verified)
+     *
+     * @example
+     * const access = await pt.getAccess();
+     * if (access.role === 'manager') showManagerView(); else showClientView();
+     */
+    getAccess: async function() {
+      const response = await this.action('get_access', {});
+      return response.result;
+    },
+
+    /**
+     * People on the link (share) of this app. The mode, audience and AI access
+     * of a link are set by its owner in PrimeThink and cannot be changed here.
+     */
+    share: {
+      /**
+       * Invite people by email. The server checks the caller may invite and may
+       * give the role (the manifest's can_invite).
+       * @param {string[]} emails - Addresses to invite (at most 50)
+       * @param {object} [options] - { role, shareId } (shareId only for members of a chat with several links)
+       * @returns {Promise<{invited: object[], alreadyMembers: string[]}>}
+       * @example
+       * await pt.share.invite(['ana@example.com'], { role: 'client' });
+       */
+      invite: async function(emails, options) {
+        var opts = options || {};
+        var params = { emails: emails };
+        if (opts.role) { params.role = opts.role; }
+        if (opts.shareId) { params.share_id = opts.shareId; }
+        const response = await window.pt.action('share_invite', params);
+        return response.result;
+      },
+
+      /**
+       * List the people on the link: everyone for the chat's members, the
+       * people they invited for visitors.
+       * @param {object} [options] - { shareId }
+       * @returns {Promise<object[]>}
+       */
+      members: async function(options) {
+        var opts = options || {};
+        const response = await window.pt.action('share_members', opts.shareId ? { share_id: opts.shareId } : {});
+        return response.result.members;
+      },
+
+      /**
+       * Remove someone from the link (the owner: anyone; others: people they invited).
+       * @param {number} memberId
+       * @param {object} [options] - { shareId }
+       */
+      revoke: async function(memberId, options) {
+        var opts = options || {};
+        var params = { member_id: memberId };
+        if (opts.shareId) { params.share_id = opts.shareId; }
+        const response = await window.pt.action('share_revoke', params);
+        return response.result;
+      }
+    },
+
+    /**
+     * Visitors who came through a link without signing in can confirm an email
+     * to keep their conversation (it becomes a guest account).
+     */
+    auth: {
+      _shareToken: function() {
+        var match = /[?&]share=([0-9a-fA-F-]{36})/.exec(window.location.search || '');
+        if (!match) { throw new Error('This page was not opened through a share link'); }
+        return match[1];
+      },
+
+      _post: async function(path, body) {
+        var response = await fetch('/api/v1/public/s/' + window.pt.auth._shareToken() + path, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        var data = await response.json().catch(function() { return {}; });
+        if (!response.ok) {
+          var error = new Error((data && data.detail && (data.detail.code || data.detail)) || 'Request failed');
+          error.status = response.status;
+          error.detail = data && data.detail;
+          throw error;
+        }
+        return data;
+      },
+
+      /**
+       * Email a 6-digit code to the address. After a few requests the server
+       * answers with error.detail.code === 'CAPTCHA_REQUIRED': ask again with a
+       * reCAPTCHA token (action "share_guest_code").
+       * @param {string} email
+       * @param {object} [options] - { recaptchaToken, recaptchaVersion ('v3' | 'v2') }
+       */
+      requestEmailCode: async function(email, options) {
+        var opts = options || {};
+        var body = { email: email };
+        if (opts.recaptchaToken) {
+          body.recaptcha_token = opts.recaptchaToken;
+          body.recaptcha_version = opts.recaptchaVersion || 'v3';
+        }
+        return window.pt.auth._post('/guest/code', body);
+      },
+
+      /**
+       * Check the code and turn this visitor into a guest (or into the account
+       * the address already belongs to). Reload the app afterwards.
+       * @param {string} email
+       * @param {string} code
+       * @param {object} [profile] - { firstName, lastName }
+       * @returns {Promise<object>} the new session
+       */
+      verifyEmail: async function(email, code, profile) {
+        var p = profile || {};
+        return window.pt.auth._post('/guest/verify', {
+          email: email, code: code, first_name: p.firstName, last_name: p.lastName
+        });
+      }
+    },
+
+    /**
      * Get all mentionable entities available in the chat
      * Returns users, virtual assistants, other chats, and tasks that can be mentioned.
      * Results are filtered based on the current user's permissions.
@@ -2181,12 +2955,8 @@
         formData.append('action_data', JSON.stringify(actionData));
 
         try {
-          const response = await fetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
+          const response = await this._liveFetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
             method: 'POST',
-            headers: {
-              'X-CSRF-Token': this.csrfToken,
-              'X-Scoped-Token': this.scopedToken
-            },
             body: formData
           });
 
@@ -2233,6 +3003,14 @@
      * - 'search':   indexed in the vector database for semantic search / RAG retrieval
      * - 'attached': attached as media directly to the LLM call
      * - 'context':  entire document text injected into the LLM context on every call
+     *
+     * It also decides whether text is extracted at upload: 'archived' stores the
+     * file only (plain-text files keep their own text), so a PDF / DOCX has no text
+     * until something reads it. pt.getDocumentText() then starts the extraction and
+     * answers { status: 'processing' } until the text is there; pt.waitForDocumentText()
+     * does the polling for you. 'context' extracts the text at upload; 'attached' does
+     * too unless the model reads the file natively (images, PDFs on a PDF-native model);
+     * 'search' also chunks and indexes it.
      *
      * @example
      * // Upload files to the default chat folder
@@ -2308,12 +3086,8 @@
       formData.append('action_data', JSON.stringify(actionData));
 
       try {
-        const response = await fetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
+        const response = await this._liveFetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
           method: 'POST',
-          headers: {
-            'X-CSRF-Token': this.csrfToken,
-            'X-Scoped-Token': this.scopedToken
-          },
           body: formData
         });
 
@@ -2499,7 +3273,24 @@
      * @param {string} query - Natural language search query
      * @param {string} scope - Search scope: 'ALL', 'DOCUMENTS_ONLY', or 'COLLECTIONS_ONLY' (default: 'ALL')
      * @param {number[]} documentIds - Optional array of document IDs to limit the search scope
+     * @param {object} options - Optional search options
+     * @param {string} options.format - 'xml' (default: one XML string for an LLM prompt) or
+     *   'json' (a ranked list of hits a UI can render, paged with offset / next_offset)
+     * @param {number} options.topK - Hits to return, 1-50 (default: the user's RAG setting)
+     * @param {number} options.offset - JSON only: skip this many hits (offset + topK <= 200)
+     * @param {number} options.scoreThreshold - Minimum similarity 0-1 (default: the user's RAG setting)
+     * @param {string} options.dedup - 'document' (default: the best chunk of each document) or
+     *   'none' (every matching chunk, several per document)
      * @returns {Promise<object>} Search results with matching content
+     *
+     * @example
+     * // Structured hits for a results list, 20 per page
+     * const page1 = await pt.searchDocuments('refund policy', 'ALL', null, { format: 'json', topK: 20 });
+     * page1.results.forEach(h => console.log(h.document_id, h.document_name, h.score, h.text));
+     * if (page1.next_offset !== null) {
+     *   const page2 = await pt.searchDocuments('refund policy', 'ALL', null,
+     *     { format: 'json', topK: 20, offset: page1.next_offset });
+     * }
      *
      * @example
      * // Search everything
@@ -2523,7 +3314,7 @@
      * const docIds = folder.entries.filter(e => e.type === 'file').map(e => e.id);
      * const results = await pt.searchDocuments('revenue', 'DOCUMENTS_ONLY', docIds);
      */
-    searchDocuments: async function(query, scope = 'ALL', documentIds = null) {
+    searchDocuments: async function(query, scope = 'ALL', documentIds = null, options = {}) {
       if (!query || typeof query !== 'string') {
         throw new Error('query must be a non-empty string');
       }
@@ -2542,6 +3333,13 @@
         params.document_ids = documentIds;
       }
 
+      const opts = options || {};
+      if (opts.format !== undefined) params.format = opts.format;
+      if (opts.topK !== undefined) params.top_k = opts.topK;
+      if (opts.offset !== undefined) params.offset = opts.offset;
+      if (opts.scoreThreshold !== undefined) params.score_threshold = opts.scoreThreshold;
+      if (opts.dedup !== undefined) params.dedup = opts.dedup;
+
       const response = await this.action('rag_search_documents_and_collections', params);
 
       return response.result;
@@ -2555,10 +3353,28 @@
      * @param {number} options.to - Ending character index (default: null for full text)
      * @returns {Promise<object>} Document text and metadata
      *
+     * Possible answers:
+     * - { document_id, text, full_text: true }                 the text (or { from_index, to_index, text } for a slice)
+     * - { document_id, status: 'processing', text: null, message, retry_after_ms }
+     *     NOT final: the text is being extracted; ask again after retry_after_ms.
+     *     A file uploaded with attachmentMode 'archived' (the default) is stored without
+     *     extraction, so the FIRST read of a PDF / DOCX starts it and answers this.
+     * - { document_id, status: 'Error', text: null, message: 'Text extraction failed' }
+     *     final: the extraction failed (e.g. an unsupported or corrupt file)
+     * - { document_id, text: null, message: 'Document text not available' }
+     *     final: the document has no text (an image, a scan with no readable text)
+     *
+     * pt.waitForDocumentText() polls the 'processing' answer for you.
+     * Rejects (403) when the document is not in this chat.
+     *
      * @example
      * // Get full document text
      * const doc = await pt.getDocumentText(123);
-     * console.log(doc.text);
+     * if (doc.status === 'processing') {
+     *   // retry after doc.retry_after_ms, or use pt.waitForDocumentText(123)
+     * } else {
+     *   console.log(doc.text);   // null when the document has no text
+     * }
      *
      * @example
      * // Get first 1000 characters
@@ -2585,6 +3401,105 @@
       }
 
       const response = await this.action('get_document_text', params);
+      return response.result;
+    },
+
+    /**
+     * Wait until a document's text can be read, then return it
+     *
+     * Polls pt.getDocumentText() while it answers { status: 'processing' } (the
+     * extraction of an 'archived' file starts on the first read). Resolves with the
+     * final answer: { text, full_text: true } when there is text, or { text: null, ... }
+     * when the document has none. Rejects when the extraction failed (status 'Error')
+     * or on timeout.
+     *
+     * @param {number} docId - Document ID
+     * @param {object} options - Optional configuration
+     * @param {number} options.timeout - Timeout in milliseconds (default: 120000 = 2 minutes)
+     * @param {number} options.interval - Poll interval in ms when the server gives none (default: 3000)
+     * @returns {Promise<object>} The final getDocumentText() answer
+     *
+     * @example
+     * const result = await pt.uploadFiles(form, 'patents');   // archived by default
+     * const doc = result.documents[0];
+     * const { text } = await pt.waitForDocumentText(doc.id, { timeout: 60000 });
+     * if (text === null) showMessage(`${doc.name} has no readable text`);
+     */
+    waitForDocumentText: async function(docId, options = {}) {
+      if (!docId || typeof docId !== 'number') {
+        throw new Error('docId must be a valid number');
+      }
+      const timeout = options.timeout || 120000;
+      const interval = options.interval || 3000;
+      const deadline = Date.now() + timeout;
+      const MIN_READ_MS = 50;  // below this, no read can finish before the deadline
+      const timeoutError = function() {
+        return new Error('Timeout waiting for the text of document ' + docId);
+      };
+
+      while (true) {
+        // Bound each read by the time left, so a stalled request cannot keep the
+        // promise pending past the deadline.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw timeoutError();
+        }
+        let timer = null;
+        let result;
+        try {
+          result = await Promise.race([
+            this.getDocumentText(docId),
+            new Promise(function(_, reject) {
+              timer = setTimeout(function() { reject(timeoutError()); }, remaining);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (result && result.status === 'Error') {
+          throw new Error('Text extraction failed for document ' + docId);
+        }
+        if (!result || result.status !== 'processing') {
+          return result;
+        }
+        // Never sleep past the deadline: when the server asks for a longer wait than
+        // the time left, sleep half of what is left so one more read still fits.
+        const left = deadline - Date.now();
+        if (left < MIN_READ_MS) {
+          throw timeoutError();
+        }
+        const wait = Math.min(result.retry_after_ms || interval, Math.floor(left / 2));
+        await new Promise(function(r) { setTimeout(r, wait); });
+      }
+    },
+
+    /**
+     * Change a document's role in this chat (its attachment mode)
+     *
+     * Raising the role runs only the processing it is missing: 'context' extracts the
+     * text, 'attached' does too unless the model reads the file natively (images, PDFs
+     * on a PDF-native model), 'search' also chunks and indexes it. Lowering it undoes
+     * nothing.
+     * Needs the right to edit the chat's documents (rejects with 403 otherwise) and
+     * rejects with 404 when the document is not in this chat.
+     *
+     * @param {number} docId - Document ID
+     * @param {string} status - One of: 'archived', 'search', 'attached', 'context'
+     * @returns {Promise<object>} { document_id, document_status }
+     *
+     * @example
+     * // Make an uploaded file searchable by the chat's agent
+     * await pt.setDocumentStatus(doc.id, 'search');
+     */
+    setDocumentStatus: async function(docId, status) {
+      if (!docId || typeof docId !== 'number') {
+        throw new Error('docId must be a valid number');
+      }
+      const ALLOWED_STATUSES = ['archived', 'search', 'attached', 'context'];
+      if (!ALLOWED_STATUSES.includes(status)) {
+        throw new Error('status must be one of: ' + ALLOWED_STATUSES.join(', '));
+      }
+      const response = await this.action('set_document_status', { document_id: docId, status: status });
       return response.result;
     },
 
@@ -2625,6 +3540,14 @@
      * - 'search':   indexed in the vector database for semantic search / RAG retrieval
      * - 'attached': attached as media directly to the LLM call
      * - 'context':  entire document text injected into the LLM context on every call
+     *
+     * It also decides whether text is extracted at upload: 'archived' stores the
+     * file only (plain-text files keep their own text), so a PDF / DOCX has no text
+     * until something reads it. pt.getDocumentText() then starts the extraction and
+     * answers { status: 'processing' } until the text is there; pt.waitForDocumentText()
+     * does the polling for you. 'context' extracts the text at upload; 'attached' does
+     * too unless the model reads the file natively (images, PDFs on a PDF-native model);
+     * 'search' also chunks and indexes it.
      *
      * @example
      * // Save plain text
@@ -2800,20 +3723,28 @@
      * Check the processing/availability status of a document
      *
      * @param {number} docId - Document ID to check
-     * @returns {Promise<object>} Status object with document_id and document_status
+     * @returns {Promise<object>} { document_id, document_status, text_available, processing }
      *
      * Possible status values (DocumentStatus):
      * - 'Added':     File uploaded; original file present, no text extracted yet
      * - 'Loaded':    Text has been extracted from the file
      * - 'Processed': Chunks created (for documents that need vector indexing)
-     * - 'Ready':     Chunks indexed; document ready for semantic search / RAG
+     * - 'Ready':     Processed as far as its role in the chat needs (see below)
      * - 'Error':     Error during extraction or indexing
-     * - null: Document not found or not accessible
+     *
+     * 'Ready' does not mean "has text": an 'archived' file is Ready once stored.
+     * - text_available: true when the extracted text is there to read
+     * - processing: how far the pipeline has been asked to go for the file:
+     *   'none' (stored only), 'text' (text extracted) or 'full' (also chunked and
+     *   indexed); null for documents outside that model (e.g. URL documents)
+     *
+     * Rejects (HTTP 404) when the document is not visible in this chat: its own
+     * documents, its workspace's and those of collections attached to it.
      *
      * @example
      * const status = await pt.getDocumentStatus(156);
-     * if (status.document_status === 'Ready') {
-     *   const text = await pt.getDocumentText(156);
+     * if (status.text_available) {
+     *   const { text } = await pt.getDocumentText(156);
      * }
      *
      * @example
@@ -2902,20 +3833,22 @@
       }
 
       // Use fetch to get the file with auth headers, then trigger download
-      const response = await fetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
+      // FormData, not JSON: /action takes `action_data` as a Form field
+      // (routes.py execute_action), so the JSON body this used to send was
+      // rejected with a validation error before authentication was even
+      // considered. Pre-existing, fixed here because the call site moved.
+      const downloadForm = new FormData();
+      downloadForm.append('action_data', JSON.stringify({
+        action: 'download_documents',
+        params: {
+          document_ids: documentIds,
+          as_zip: asZip
+        }
+      }));
+
+      const response = await this._liveFetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CSRF-Token': this.csrfToken,
-          'X-Scoped-Token': this.scopedToken
-        },
-        body: JSON.stringify({
-          action: 'download_documents',
-          params: {
-            document_ids: documentIds,
-            as_zip: asZip
-          }
-        })
+        body: downloadForm
       });
 
       if (!response.ok) {
@@ -2998,9 +3931,18 @@
 
     /**
      * Get documents within specified collections
-     * Returns documents grouped by collection ID.
+     * Returns documents grouped by collection ID, sorted by name.
+     *
+     * Without `limit`, every document of each collection is returned: the SDK
+     * pages through `pt.listCollectionDocuments()` 1000 documents at a time, so
+     * a large collection costs several requests. With `limit`, one request
+     * returns at most `limit` documents per collection (1-1000), the first by
+     * name. For filtering, sorting or "load more" lists, page through a single
+     * collection with `pt.listCollectionDocuments()` instead.
      *
      * @param {number[]} collectionIds - Array of collection IDs
+     * @param {object} [options]
+     * @param {number} [options.limit] - Max documents per collection, 1-1000 (default: all of them)
      * @returns {Promise<object>} Object keyed by collection ID (as strings) with document arrays
      *
      * @example
@@ -3028,14 +3970,88 @@
      *   });
      * });
      */
-    getDocumentsInCollections: async function(collectionIds) {
+    getDocumentsInCollections: async function(collectionIds, options = {}) {
+      options = options || {};
       if (!Array.isArray(collectionIds) || collectionIds.length === 0) {
         throw new Error('collectionIds must be a non-empty array');
       }
 
-      const response = await this.action('documents_in_collections', {
-        collection_ids: collectionIds
-      });
+      if (options.limit != null) {
+        const response = await this.action('documents_in_collections', {
+          collection_ids: collectionIds,
+          limit: options.limit
+        });
+        return response.result;
+      }
+
+      // No limit: page through each collection so no single response has to
+      // hold a whole (possibly huge) collection.
+      const pageSize = 1000;
+      const fetchAll = async (collectionId) => {
+        const documents = [];
+        let key = String(collectionId);
+        let offset = 0;
+        while (true) {
+          const page = await this.listCollectionDocuments(collectionId, { limit: pageSize, offset });
+          if (page.collection_id != null) key = String(page.collection_id);
+          documents.push(...page.documents);
+          const next = page.pagination ? page.pagination.next_offset : null;
+          // Stop on the last page, and on a next_offset that does not move
+          // forward so a bad response can never loop forever.
+          if (next == null || next <= offset) break;
+          offset = next;
+        }
+        return [key, documents];
+      };
+      const uniqueIds = Array.from(new Set(collectionIds));
+      const entries = await Promise.all(uniqueIds.map(fetchAll));
+      const result = {};
+      for (const [key, documents] of entries) {
+        result[key] = documents;
+      }
+      return result;
+    },
+
+    /**
+     * List one page of the documents of a collection attached to this chat.
+     *
+     * @param {number} collectionId - Collection ID (from `pt.listCollections()`)
+     * @param {object} [options]
+     * @param {number} [options.limit] - Page size, 1-1000 (default 100)
+     * @param {number} [options.offset] - Documents to skip (default 0); use `pagination.next_offset`
+     * @param {string} [options.nameContains] - Case-insensitive substring of the document name
+     * @param {string} [options.sort] - 'name' (default) or 'created_at' (when added to the collection)
+     * @param {string} [options.order] - 'asc' (default) or 'desc'
+     * @returns {Promise<object>} `{ collection_id, documents, count,
+     *   pagination: { limit, offset, has_more, next_offset, total } }`
+     *
+     * @example
+     * // Page through every document
+     * let offset = 0, all = [];
+     * while (offset !== null) {
+     *   const page = await pt.listCollectionDocuments(10, { offset, limit: 500 });
+     *   all.push(...page.documents);
+     *   offset = page.pagination.next_offset;
+     * }
+     *
+     * @example
+     * // Search box: newest matching documents first
+     * const page = await pt.listCollectionDocuments(10, {
+     *   nameContains: 'invoice', sort: 'created_at', order: 'desc', limit: 20
+     * });
+     */
+    listCollectionDocuments: async function(collectionId, options = {}) {
+      options = options || {};
+      if (collectionId === undefined || collectionId === null) {
+        throw new Error('collectionId is required');
+      }
+      const params = { collection_id: collectionId };
+      if (options.limit != null) params.limit = options.limit;
+      if (options.offset != null) params.offset = options.offset;
+      if (options.nameContains != null) params.name_contains = options.nameContains;
+      if (options.sort != null) params.sort = options.sort;
+      if (options.order != null) params.order = options.order;
+      const response = await this.action('list_collection_documents', params);
       return response.result;
     },
 
@@ -3118,12 +4134,8 @@
         }));
 
         try {
-          const response = await fetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
+          const response = await this._liveFetch(this._getUrl(`/api/v1/live/${this.chatId}/action`), {
             method: 'POST',
-            headers: {
-              'X-CSRF-Token': this.csrfToken,
-              'X-Scoped-Token': this.scopedToken
-            },
             body: formData
           });
 
@@ -3393,7 +4405,10 @@
      * @param {string} options.provider - Provider: 'auto', 'openai', or 'google' (default: user setting or 'auto')
      * @param {string} options.style - Image style (default: 'realistic')
      * @param {string} options.size - Image dimensions (default: '1024x1024')
-     * @param {string[]} options.reference_images - Array of reference image URLs
+     * @param {Array<string|File|Blob>|FileList} options.reference_images - Reference files: File/Blob objects
+     *   (uploaded), or strings - a public http(s) URL, a data URL (data:image/png;base64,...) or plain base64.
+     *   OpenAI accepts PNG, JPEG and WEBP images; Google also accepts PDF, plain text, Markdown and CSV files.
+     * @param {string[]} options.reference_document_ids - UUIDs of existing documents to use as references
      * @param {number} options.reference_weight - Influence of reference images 0.0-1.0 (default: 0.5)
      * @param {string} options.folder - Destination folder for saving (default: 'images')
      * @param {number} options.count - Number of images to generate 1-4 (default: 1)
@@ -3444,6 +4459,15 @@
      * });
      *
      * @example
+     * // Uploading a file picked by the user, or reusing a document already in the chat
+     * await pt.generateImage({
+     *   prompt: "An infographic summarising this report",
+     *   provider: "google",
+     *   reference_images: document.querySelector('input[type=file]').files,
+     *   reference_document_ids: ["8f6c2a1e-..."]
+     * });
+     *
+     * @example
      * // Organize in folders
      * await pt.generateImage({
      *   prompt: "Company logo design",
@@ -3478,8 +4502,25 @@
       if (options.size) {
         params.size = options.size;
       }
-      if (options.reference_images && Array.isArray(options.reference_images)) {
-        params.reference_images = options.reference_images;
+      // Strings travel in the JSON params; File/Blob objects are uploaded as files.
+      const referenceFiles = [];
+      if (options.reference_images) {
+        const referenceStrings = [];
+        for (const ref of Array.from(options.reference_images)) {
+          if (typeof ref === 'string') {
+            referenceStrings.push(ref);
+          } else if (ref && typeof ref === 'object' && typeof ref.arrayBuffer === 'function') {
+            referenceFiles.push(ref);
+          } else {
+            throw new Error('options.reference_images entries must be strings or File/Blob objects');
+          }
+        }
+        if (referenceStrings.length) {
+          params.reference_images = referenceStrings;
+        }
+      }
+      if (options.reference_document_ids && Array.isArray(options.reference_document_ids)) {
+        params.reference_document_ids = options.reference_document_ids;
       }
       if (options.reference_weight !== undefined) {
         params.reference_weight = options.reference_weight;
@@ -3497,7 +4538,7 @@
         params.name = options.name;
       }
 
-      const response = await this.action('generate_image', params);
+      const response = await this.action('generate_image', params, referenceFiles);
       return response;
     },
 
@@ -3754,26 +4795,55 @@
     // ============================================================================
 
     /**
-     * Generate a single-use ElevenLabs Scribe token for realtime speech-to-text
+     * Generate a short-lived token for realtime speech-to-text
      *
-     * Returns a short-lived token and WebSocket URL that the client can use to
-     * connect directly to the ElevenLabs Scribe v2 WebSocket for streaming
-     * transcription. The token expires after 15 minutes.
+     * Returns a token and WebSocket URL that the client uses to stream microphone
+     * audio directly to the provider. The provider's API key (ELEVENLABS_API_KEY or
+     * OPENAI_API_KEY) must be set as a variable for the user or group.
      *
+     * - `elevenlabs` (default): single-use ElevenLabs Scribe v2 token, valid for
+     *   15 minutes. Pass it as the `token` query parameter. The server detects
+     *   speech turns itself.
+     * - `openai`: OpenAI Realtime client secret bound to a `gpt-live-transcribe`
+     *   transcription session (24 kHz mono PCM16, no server-side turn detection).
+     *   It can open sessions for 10 minutes; an open session keeps running. Pass
+     *   it as a WebSocket subprotocol, stream base64 PCM16 with
+     *   `input_audio_buffer.append`, and send `input_audio_buffer.commit` when the
+     *   speaker pauses to get that turn's final transcript.
+     *
+     * @param {object} [options]
+     * @param {'elevenlabs'|'openai'} [options.provider='elevenlabs'] - Transcription provider
      * @returns {Promise<object>} Result with token and websocket_url
      *
      * Response structure:
-     * - token: Single-use authentication token for the WebSocket connection
-     * - websocket_url: The ElevenLabs Scribe WebSocket URL to connect to
+     * - token: Short-lived authentication token for the WebSocket connection
+     * - websocket_url: The provider's realtime WebSocket URL to connect to
+     * - expires_in_seconds: Seconds left to open a session (openai only)
      *
      * @example
-     * // Get token and connect to WebSocket
+     * // ElevenLabs Scribe v2
      * const { token, websocket_url } = await pt.sttStreamToken();
-     * const ws = new WebSocket(websocket_url);
-     * // Use token to authenticate the WebSocket connection
+     * const ws = new WebSocket(`${websocket_url}?token=${token}&model_id=scribe_v2_realtime`
+     *   + '&audio_format=pcm_16000&commit_strategy=vad');
+     *
+     * @example
+     * // OpenAI gpt-live-transcribe
+     * const { token, websocket_url } = await pt.sttStreamToken({ provider: 'openai' });
+     * const ws = new WebSocket(websocket_url, ['realtime', `openai-insecure-api-key.${token}`]);
+     * ws.onmessage = (e) => {
+     *   const event = JSON.parse(e.data);
+     *   if (event.type === 'conversation.item.input_audio_transcription.delta') showPartial(event.delta);
+     *   if (event.type === 'conversation.item.input_audio_transcription.completed') addFinal(event.transcript);
+     * };
+     * // For each 24 kHz PCM16 chunk:
+     * ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: base64Pcm16 }));
+     * // When the speaker pauses:
+     * ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
      */
-    sttStreamToken: async function() {
-      const response = await this.action('stt_stream_token');
+    sttStreamToken: async function(options = {}) {
+      const params = {};
+      if (options && options.provider) params.provider = options.provider;
+      const response = await this.action('stt_stream_token', params);
       return response;
     },
 
@@ -3869,82 +4939,134 @@
     },
 
     /**
-     * Get a scoped DB client for a named DB Collection.
+     * Get a scoped DB client for a DB Collection, referenced by name or by id.
      *
-     * Returns synchronously — the collection name is resolved lazily on the first
+     * Returns synchronously — the collection is resolved lazily on the first
      * CRUD call. This allows `const db = pt.db('project-db')` at module scope.
+     *
+     * Pass the numeric collection id (from `db_list_collections`) to target a
+     * collection unambiguously, e.g. when two attached collections share a name.
      *
      * The returned client exposes the same CRUD methods as `pt` itself:
      * - list(options), get(entityId), add(entityName, data), edit(entityId, data, merge, ifUnchangedSince)
      * - batchAdd(entityName, dataArray), batchEdit(items), delete(entityId), batchDelete(ids)
      *
-     * @param {string} collectionName - The name of the DB Collection
-     * @returns {DbCollectionClient} A scoped client for the named collection
+     * @param {string|number} collection - The DB Collection name, or its numeric id
+     * @returns {DbCollectionClient} A scoped client for the collection
      *
      * @example
      * const db = pt.db('project-db');
      * const issues = await db.list({ entityNames: ['issue'] });
      * await db.add('issue', { title: 'Bug report', status: 'open' });
+     *
+     * // By id
+     * const byId = pt.db(42);
      */
-    db: function(collectionName) {
-      if (!collectionName || typeof collectionName !== 'string') {
-        throw new Error('collectionName must be a non-empty string');
+    db: function(collection) {
+      var isId = typeof collection === 'number' && Number.isInteger(collection) && collection > 0;
+      var isName = typeof collection === 'string' && collection.length > 0;
+      if (!isId && !isName) {
+        throw new Error('collection must be a non-empty string name or a positive integer id');
       }
-      return new DbCollectionClient(collectionName, this);
+      return new DbCollectionClient(collection, this);
     }
   };
 
-  /**
-   * Client for performing CRUD operations on a specific DB Collection.
-   * Created via pt.db('collection-name'). All methods mirror the pt.* CRUD API
-   * but target the named collection's entity store.
-   *
-   * @class
-   * @param {string} collectionName - The DB Collection name
-   * @param {object} pt - Reference to the pt library instance
-   */
   function _isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
   }
 
-  function DbCollectionClient(collectionName, pt) {
-    this.collectionName = collectionName;
+  /**
+   * Client for performing CRUD operations on a specific DB Collection.
+   * Created via pt.db('collection-name') or pt.db(collectionId). All methods mirror
+   * the pt.* CRUD API but target the collection's entity store.
+   *
+   * @class
+   * @param {string|number} collection - The DB Collection name, or its numeric id
+   * @param {object} pt - Reference to the pt library instance
+   */
+  function DbCollectionClient(collection, pt) {
+    if (typeof collection === 'number') {
+      this.collectionId = collection;
+      this.collectionName = null;
+    } else {
+      this.collectionId = null;
+      this.collectionName = collection;
+    }
     this._pt = pt;
   }
 
   /**
-   * List entities in this DB Collection with optional filtering and pagination.
-   * Same options as pt.list().
+   * Merge the collection reference (collection_id or collection_name) into action params.
+   * @private
+   */
+  DbCollectionClient.prototype._params = function(params) {
+    var ref = this.collectionId !== null
+      ? { collection_id: this.collectionId }
+      : { collection_name: this.collectionName };
+    return Object.assign(ref, params);
+  };
+
+  /**
+   * List entities in this DB Collection with optional filtering, search,
+   * sorting and pagination. Takes pt.list()'s options and row limits (at most
+   * 1000 rows per call, 100 by default) plus search, orderBy, orderDir,
+   * orderType, after and includeTotal (DB Collections only).
+   *
+   * For large collections, page with a cursor: pass `limit` and, for each
+   * next page, `after: meta.pagination.next_cursor` (null on the last page).
+   * Deep cursor pages cost the same as the first; deep `offset` pages do not.
    *
    * @param {object} options - Query options
    * @param {string[]} [options.entityNames] - Entity types to filter
    * @param {object} [options.filters] - JSON field filters with operator support
-   * @param {number} [options.limit] - Max results
+   * @param {string} [options.search] - Full-text search over every text and number value;
+   *   every word must match, as a prefix ("scriv" finds "Scrivania"). Default order: relevance
+   * @param {string} [options.orderBy] - 'created_at', 'updated_at', 'id', '_relevance' or a data field
+   *   ('data.<field>' for a field named like a column)
+   * @param {string} [options.orderDir] - 'asc' or 'desc' (default 'desc' for columns and relevance,
+   *   'asc' for data fields)
+   * @param {string} [options.orderType] - Data fields only: 'text' (default) or 'number'
+   * @param {string} [options.after] - The previous page's pagination.next_cursor
+   * @param {boolean} [options.includeTotal] - Also return total (counted up to 10,000) and total_capped
+   * @param {number} [options.limit] - Max results (default 100, max 1000)
    * @param {number} [options.offset] - Skip count
    * @param {number} [options.page] - Page number (1-indexed)
    * @param {number} [options.pageSize] - Items per page
-   * @param {boolean} [options.returnMetadata] - If true, return {entities, count, pagination}
+   * @param {boolean} [options.returnMetadata] - If true, return {entities, count, pagination}, plus
+   *   total and total_capped when includeTotal is set
    * @returns {Promise<Array|object>} Entities array or metadata object
    */
   DbCollectionClient.prototype.list = async function(options) {
     options = options || {};
-    var response = await this._pt.action('db_list', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_list', this._params({
       entity_names: options.entityNames,
       filters: options.filters,
+      search: options.search,
+      order_by: options.orderBy,
+      order_dir: options.orderDir,
+      order_type: options.orderType,
+      after: options.after,
+      include_total: options.includeTotal,
       limit: options.limit,
       offset: options.offset,
       page: options.page,
       page_size: options.pageSize
-    });
+    }));
 
     var result = response.result;
     if (options.returnMetadata === true) {
-      return {
+      var meta = {
         entities: result.entities,
         count: result.count,
         pagination: result.pagination
       };
+      // Only with includeTotal: the server sends total and total_capped then.
+      if (result.total !== undefined) {
+        meta.total = result.total;
+        meta.total_capped = result.total_capped;
+      }
+      return meta;
     }
     return result.entities;
   };
@@ -3958,10 +5080,9 @@
     if (!entityId) {
       throw new Error('entityId is required');
     }
-    var response = await this._pt.action('db_get', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_get', this._params({
       entity_id: entityId
-    });
+    }));
     return response.result;
   };
 
@@ -3978,11 +5099,10 @@
     if (!_isPlainObject(data)) {
       throw new Error('data must be a plain object');
     }
-    var response = await this._pt.action('db_add', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_add', this._params({
       entity_name: entityName,
       data: data
-    });
+    }));
     return response.result;
   };
 
@@ -4004,11 +5124,10 @@
         throw new Error('each item in dataArray must be a plain object');
       }
     }
-    var response = await this._pt.action('db_batch_add', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_batch_add', this._params({
       entity_name: entityName,
       items: dataArray
-    });
+    }));
     return response.result;
   };
 
@@ -4027,12 +5146,11 @@
     if (!_isPlainObject(data)) {
       throw new Error('data must be a plain object');
     }
-    var params = {
-      collection_name: this.collectionName,
+    var params = this._params({
       entity_id: entityId,
       data: data,
       merge: merge || false
-    };
+    });
     if (ifUnchangedSince) {
       params.if_unchanged_since = ifUnchangedSince;
     }
@@ -4060,10 +5178,9 @@
         throw new Error('each item must have a data property that is a plain object');
       }
     }
-    var response = await this._pt.action('db_batch_edit', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_batch_edit', this._params({
       items: items
-    });
+    }));
     return response.result;
   };
 
@@ -4076,10 +5193,9 @@
     if (!entityId) {
       throw new Error('entityId is required');
     }
-    var response = await this._pt.action('db_delete', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_delete', this._params({
       entity_id: entityId
-    });
+    }));
     return response.result;
   };
 
@@ -4092,10 +5208,9 @@
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new Error('ids must be a non-empty array');
     }
-    var response = await this._pt.action('db_batch_delete', {
-      collection_name: this.collectionName,
+    var response = await this._pt.action('db_batch_delete', this._params({
       ids: ids
-    });
+    }));
     return response.result;
   };
 

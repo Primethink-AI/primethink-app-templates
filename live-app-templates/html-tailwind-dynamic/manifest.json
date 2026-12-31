@@ -1,0 +1,245 @@
+{
+  "manifest_version": 1,
+  "name": "PrimeThink Live App",
+  "roles": {
+    "manager": {
+      "label": "Manager",
+      "description": "Runs the app and decides who it is shared with",
+      "allow": ["owner", "member"],
+      "can_invite": ["client"]
+    },
+    "client": {
+      "label": "Client",
+      "description": "Someone the app is shared with",
+      "allow": ["member", "registered", "guest", "anonymous"]
+    }
+  },
+  "share": { "default_role": "client" },
+  "capabilities": {
+    "chat.read": true,
+    "docs.read": true,
+    "docs.download": true,
+    "members.read": { "auth.type": { "_neq": "anonymous" } },
+    "llm.chat": { "auth.type": { "_neq": "anonymous" } },
+    "llm.search": { "auth.type": { "_neq": "anonymous" } },
+    "llm.media": { "auth.type": { "_neq": "anonymous" } },
+    "docs.write": { "auth.type": { "_in": ["owner", "member"] } },
+    "tools.direct": { "auth.type": { "_in": ["owner", "member"] } },
+    "notify": { "auth.type": { "_in": ["owner", "member"] } },
+    "chat.admin": { "auth.type": { "_in": ["owner", "member"] } },
+    "share.manage": { "_or": [{ "auth.type": "owner" }, { "auth.role": "manager" }] }
+  },
+  "data": {
+    "*": {
+      "description": "Every collection without rules of its own",
+      "read": [{ "description": "Everyone on the link reads the app's data" }],
+      "create": [
+        {
+          "description": "Signed-in people add rows; a visitor without an account only in a chat of their own",
+          "when": { "_or": [{ "auth.type": { "_neq": "anonymous" } }, { "share.mode": "sub_chat" }] }
+        }
+      ],
+      "update": [
+        {
+          "description": "The owner and the chat's members change any row",
+          "when": { "auth.type": { "_in": ["owner", "member"] } }
+        },
+        {
+          "description": "Everyone else changes the rows they added",
+          "when": { "_or": [{ "auth.type": { "_neq": "anonymous" } }, { "share.mode": "sub_chat" }] },
+          "filter": { "row.creator_user_id": "$auth.id" }
+        }
+      ],
+      "delete": [
+        {
+          "description": "The owner and the chat's members delete any row",
+          "when": { "auth.type": { "_in": ["owner", "member"] } }
+        },
+        {
+          "description": "Everyone else deletes the rows they added",
+          "when": { "_or": [{ "auth.type": { "_neq": "anonymous" } }, { "share.mode": "sub_chat" }] },
+          "filter": { "row.creator_user_id": "$auth.id" }
+        }
+      ]
+    }
+  },
+  "tests": [
+    {
+      "name": "an anonymous visitor cannot use the AI",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "llm.chat",
+      "expect": "deny"
+    },
+    {
+      "name": "an anonymous visitor cannot use AI search",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "sub_chat" },
+      "op": "capability",
+      "capability": "llm.search",
+      "expect": "deny"
+    },
+    {
+      "name": "an anonymous visitor cannot generate media",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "sub_chat" },
+      "op": "capability",
+      "capability": "llm.media",
+      "expect": "deny"
+    },
+    {
+      "name": "a guest can use the AI",
+      "as": { "type": "guest", "role": "client", "email": "ana@example.com" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "llm.chat",
+      "expect": "allow"
+    },
+    {
+      "name": "an anonymous visitor reads the chat",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "chat.read",
+      "expect": "allow"
+    },
+    {
+      "name": "an anonymous visitor reads documents",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "docs.read",
+      "expect": "allow"
+    },
+    {
+      "name": "a registered visitor cannot upload documents",
+      "as": { "type": "registered", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "docs.write",
+      "expect": "deny"
+    },
+    {
+      "name": "a registered visitor cannot call tools directly",
+      "as": { "type": "registered", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "tools.direct",
+      "expect": "deny"
+    },
+    {
+      "name": "the owner manages sharing without a role",
+      "as": { "type": "owner" },
+      "op": "capability",
+      "capability": "share.manage",
+      "expect": "allow"
+    },
+    {
+      "name": "a member who is a manager manages sharing",
+      "as": { "type": "member", "role": "manager" },
+      "op": "capability",
+      "capability": "share.manage",
+      "expect": "allow"
+    },
+    {
+      "name": "a member without the manager role does not manage sharing",
+      "as": { "type": "member", "role": "client" },
+      "op": "capability",
+      "capability": "share.manage",
+      "expect": "deny"
+    },
+    {
+      "name": "a guest does not manage sharing",
+      "as": { "type": "guest", "role": "client", "email": "ana@example.com" },
+      "share": { "mode": "full" },
+      "op": "capability",
+      "capability": "share.manage",
+      "expect": "deny"
+    },
+    {
+      "name": "the owner keeps the AI",
+      "as": { "type": "owner" },
+      "op": "capability",
+      "capability": "llm.chat",
+      "expect": "allow"
+    },
+    {
+      "name": "an anonymous visitor reads the app's data",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "read",
+      "collection": "note",
+      "rows": [{ "id": 1, "creator_user_id": 9, "data": { "title": "hello" } }],
+      "expect": { "ids": [1] }
+    },
+    {
+      "name": "an anonymous visitor cannot add to the shared chat",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "full" },
+      "op": "create",
+      "collection": "note",
+      "new": { "data": { "title": "hi" } },
+      "expect": "deny"
+    },
+    {
+      "name": "an anonymous visitor adds rows in a chat of their own",
+      "as": { "type": "anonymous", "role": "client" },
+      "share": { "mode": "sub_chat" },
+      "op": "create",
+      "collection": "note",
+      "new": { "data": { "title": "hi" } },
+      "expect": "allow"
+    },
+    {
+      "name": "a guest adds rows",
+      "as": { "type": "guest", "role": "client", "email": "ana@example.com", "id": 7 },
+      "share": { "mode": "full" },
+      "op": "create",
+      "collection": "note",
+      "new": { "data": { "title": "hi" } },
+      "expect": "allow"
+    },
+    {
+      "name": "a guest changes a row they added",
+      "as": { "type": "guest", "role": "client", "email": "ana@example.com", "id": 7 },
+      "share": { "mode": "full" },
+      "op": "update",
+      "collection": "note",
+      "rows": [{ "id": 1, "creator_user_id": 7, "data": { "title": "mine" } }],
+      "row_id": 1,
+      "new": { "data": { "title": "still mine" } },
+      "expect": "allow"
+    },
+    {
+      "name": "a guest cannot change someone else's row",
+      "as": { "type": "guest", "role": "client", "email": "ana@example.com", "id": 7 },
+      "share": { "mode": "full" },
+      "op": "update",
+      "collection": "note",
+      "rows": [{ "id": 2, "creator_user_id": 9, "data": { "title": "theirs" } }],
+      "row_id": 2,
+      "new": { "data": { "title": "taken" } },
+      "expect": "deny"
+    },
+    {
+      "name": "a guest cannot delete someone else's row",
+      "as": { "type": "guest", "role": "client", "email": "ana@example.com", "id": 7 },
+      "share": { "mode": "full" },
+      "op": "delete",
+      "collection": "note",
+      "rows": [{ "id": 2, "creator_user_id": 9, "data": { "title": "theirs" } }],
+      "row_id": 2,
+      "expect": "deny"
+    },
+    {
+      "name": "a member deletes any row",
+      "as": { "type": "member", "id": 3 },
+      "op": "delete",
+      "collection": "note",
+      "rows": [{ "id": 2, "creator_user_id": 9, "data": { "title": "theirs" } }],
+      "row_id": 2,
+      "expect": "allow"
+    }
+  ]
+}

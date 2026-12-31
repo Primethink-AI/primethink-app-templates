@@ -61,10 +61,28 @@
 
     // HTM is available when JSX-like templates are useful without a build step.
     const html = htm.bind(React.createElement);
-    void html;
+
+    // Share button: shown to the people who may share this app, where PrimeThink
+    // has the share dialog. It stays hidden everywhere else, and for visitors.
+    function ShareButton() {
+      const [visible, setVisible] = React.useState(false);
+      React.useEffect(() => {
+        const pt = window.pt;
+        if (!pt || !pt.share || typeof pt.share.openDialog !== 'function' ||
+            typeof pt.getAccess !== 'function') return undefined;
+        let mounted = true;
+        pt.getAccess().then((access) => {
+          const invites = access && access.canInvite && access.canInvite.length > 0;
+          if (mounted && access && (access.principalType === 'owner' || invites)) setVisible(true);
+        }).catch(() => {});
+        return () => { mounted = false; };
+      }, []);
+      if (!visible) return null;
+      return html`<button type="button" className="fixed top-3 right-3 z-50 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-900 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-white dark:hover:bg-gray-700" onClick=${() => window.pt.share.openDialog()}>Share</button>`;
+    }
 
     function App() {
-      return null;
+      return html`<${ShareButton} />`;
     }
 
     class RootErrorBoundary extends React.Component {

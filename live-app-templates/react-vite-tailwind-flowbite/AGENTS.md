@@ -283,7 +283,12 @@ array unless you pass `returnMetadata: true`, so `.entities` on the default shap
 `undefined`, which reads as "no rows" rather than as an error. Use `rowsOf()` instead of
 writing the guard again.
 
-**Both primitives carry no palette and no `dark:`.** Their colour comes from seven
+`src/components/ShareButton.jsx`: the Share button. It renders nothing unless `pt.share.openDialog`
+exists and `pt.getAccess()` says the caller is the owner or holds a role that may invite; keep both
+checks (`src/lib/pt-share.js`) when you move it. The rules it relies on are in `public/manifest.json`,
+which the build copies to `dist/`: read "Sharing" in `README.md` before changing a role or a capability.
+
+**The component primitives carry no palette and no `dark:`.** Their colour comes from seven
 `--pt-*` variables in `index.css`, so they work unchanged under either strategy in §4.
 `tests/primitives.test.mjs` fails the suite if a palette colour or `dark:` creeps back in.
 An `@theme inline` project repoints the variables once:

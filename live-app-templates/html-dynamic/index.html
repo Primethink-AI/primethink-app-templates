@@ -27,13 +27,43 @@
       });
     })();
   </script>
+  <style>
+    /* Share button. Move or restyle it with the rest of the app. */
+    .pt-share {
+      position: fixed; top: 12px; right: 12px; z-index: 50;
+      padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 8px;
+      background: #fff; color: #111827; font: 500 14px/1.4 system-ui, sans-serif; cursor: pointer;
+    }
+    .pt-share[hidden] { display: none; }
+    .dark .pt-share { border-color: #4b5563; background: #1f2937; color: #fff; }
+  </style>
 </head>
 <body>
   <main id="app"></main>
+  <button id="pt-share" class="pt-share" type="button" hidden>Share</button>
 
   <script>
     // PrimeThink injects and initializes window.pt before the app runs.
     // Build the application from this blank canvas.
+
+    // Share button: shown to the people who may share this app, where PrimeThink
+    // has the share dialog. It stays hidden everywhere else, and for visitors.
+    (function () {
+      function show() {
+        var pt = window.pt;
+        var button = document.getElementById('pt-share');
+        if (!button || !pt || !pt.share || typeof pt.share.openDialog !== 'function' ||
+            typeof pt.getAccess !== 'function') return;
+        pt.getAccess().then(function (access) {
+          var invites = access && access.canInvite && access.canInvite.length > 0;
+          if (!access || (access.principalType !== 'owner' && !invites)) return;
+          button.addEventListener('click', function () { pt.share.openDialog(); });
+          button.hidden = false;
+        }).catch(function () {});
+      }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', show);
+      else show();
+    })();
   </script>
 </body>
 </html>

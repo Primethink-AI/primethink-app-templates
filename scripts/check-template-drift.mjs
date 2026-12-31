@@ -12,6 +12,12 @@
  * It also asserts each bridge still consults all four signals, so a change that
  * degrades every template uniformly can't slip past the equality check.
  *
+ * The sharing manifest is the same kind of invariant: every starter ships one
+ * `manifest.json` (the app's roles and what each kind of visitor may do), and a
+ * starter with a looser copy, or none, would be shared with fewer rules than the
+ * others. The check fails when a copy is missing, differs, or stops denying the
+ * AI to anonymous visitors, and when a starter loses its Share button.
+ *
  * Run: node scripts/check-template-drift.mjs
  */
 
@@ -110,6 +116,69 @@ if (bridges.size > 1) {
   }
 }
 
+// The sharing manifest. The compiled starter keeps it in public/, which Vite copies
+// to dist/ beside index.html; the others keep it beside index.html.
+const manifests = new Map(); // template name -> manifest text
+for (const name of dirs) {
+  let text = null;
+  for (const place of ['manifest.json', path.join('public', 'manifest.json')]) {
+    try {
+      text = await readFile(path.join(TEMPLATES, name, place), 'utf8');
+      break;
+    } catch {
+      /* try the next place */
+    }
+  }
+  if (text === null) {
+    errors.push(`${name}: no manifest.json (the app's sharing rules)`);
+    continue;
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(text);
+  } catch (error) {
+    errors.push(`${name}: manifest.json is not valid JSON (${error.message})`);
+    continue;
+  }
+  manifests.set(name, JSON.stringify(manifest));
+  const gates = manifest.capabilities || {};
+  for (const capability of ['llm.chat', 'llm.search', 'llm.media']) {
+    if (JSON.stringify(gates[capability]) !== '{"auth.type":{"_neq":"anonymous"}}') {
+      errors.push(`${name}: manifest.json no longer denies ${capability} to anonymous visitors`);
+    }
+  }
+  for (const role of ['manager', 'client']) {
+    if (!manifest.roles || !manifest.roles[role]) errors.push(`${name}: manifest.json has no ${role} role`);
+  }
+}
+if (manifests.size > 1) {
+  const counts = new Map();
+  for (const text of manifests.values()) counts.set(text, (counts.get(text) || 0) + 1);
+  const [majority] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+  const odd = [...manifests.entries()].filter(([, text]) => text !== majority).map(([name]) => name);
+  if (odd.length) {
+    errors.push(`manifest.json differs between templates: odd one(s) out: ${odd.join(', ')}`);
+  }
+}
+
+// The Share button: it must feature-detect the dialog, or it throws where PrimeThink has none.
+for (const name of dirs) {
+  const sources = [];
+  for (const place of ['index.html', path.join('src', 'components', 'ShareButton.jsx'), path.join('src', 'lib', 'pt-share.js')]) {
+    try {
+      sources.push(await readFile(path.join(TEMPLATES, name, place), 'utf8'));
+    } catch {
+      /* not every starter has every file */
+    }
+  }
+  const source = sources.join('\n');
+  if (!/share\.openDialog\(\)/.test(source)) {
+    errors.push(`${name}: no Share button calling pt.share.openDialog()`);
+  } else if (!/typeof [\w.?]*openDialog\s*[!=]==\s*'function'/.test(source) || !/getAccess\(\)/.test(source)) {
+    errors.push(`${name}: the Share button must check that pt.share.openDialog exists and ask pt.getAccess()`);
+  }
+}
+
 if (warnings.length) {
   console.error('Template drift warnings:');
   warnings.forEach((w) => console.error(`- ${w}`));
@@ -123,7 +192,8 @@ if (errors.length) {
 }
 
 console.log(
-  `Template drift check passed: ${bridges.size} templates share one theme bridge (all four signals present)` +
+  `Template drift check passed: ${bridges.size} templates share one theme bridge (all four signals present), ` +
+    'one sharing manifest and a Share button' +
     (warnings.length ? `, ${warnings.length} warning(s) above` : '') +
     '.'
 );

@@ -43,10 +43,30 @@
 </head>
 <body>
   <main id="app"></main>
+  <button id="pt-share" type="button" hidden class="fixed top-3 right-3 z-50 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-900 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-white dark:hover:bg-gray-700">Share</button>
 
   <script>
     // PrimeThink injects and initializes window.pt before the app runs.
     // Build the application from this blank Tailwind canvas.
+
+    // Share button: shown to the people who may share this app, where PrimeThink
+    // has the share dialog. It stays hidden everywhere else, and for visitors.
+    (function () {
+      function show() {
+        var pt = window.pt;
+        var button = document.getElementById('pt-share');
+        if (!button || !pt || !pt.share || typeof pt.share.openDialog !== 'function' ||
+            typeof pt.getAccess !== 'function') return;
+        pt.getAccess().then(function (access) {
+          var invites = access && access.canInvite && access.canInvite.length > 0;
+          if (!access || (access.principalType !== 'owner' && !invites)) return;
+          button.addEventListener('click', function () { pt.share.openDialog(); });
+          button.hidden = false;
+        }).catch(function () {});
+      }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', show);
+      else show();
+    })();
   </script>
 </body>
 </html>

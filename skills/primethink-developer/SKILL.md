@@ -775,6 +775,99 @@ that must survive a close and reload — go fire-and-forget: send the hidden mes
 returned `task_id` in ChatDB, and pick the reply up when it arrives or on the next load
 (`onAiTaskChanged` / `resumeAiTasks` in `pt-ai.js`, `useAiTask` in `ptr-ai.js`).
 
+### Sharing: manifest, roles and the Share button
+
+An app is shared through links its owner creates in PrimeThink. What each person may do in
+a shared app is decided on the server, on every `pt` call, by `app/manifest.json`. Every
+starter ships one: `manifest.json` beside `index.html` (`public/manifest.json` in the compiled
+starter, which the build copies to `dist/`). Deploy it with the page. The page's own checks
+decide only what to show; they protect nothing.
+
+**Who is asking.** Rules read `auth.type` (`owner`, `member` of the chat, `registered` with a
+PrimeThink account, `guest` with a confirmed email, `anonymous`), `auth.role` (the app role)
+and `share.mode` (`internal`, `full`, `role_view`, `sub_chat`).
+
+**Roles.** The starter declares `manager` (owner and members; `can_invite: ["client"]`) and
+`client` (everyone the app is shared with; the `default_role` of a new link). `allow` lists
+the kinds of person that may hold a role. An open link needs a default role whose `allow`
+covers everyone the link is for, which is why `client` allows `anonymous`. Add a role by
+adding a key under `roles`; a rule can then test `{ "auth.role": "<key>" }`.
+
+**Capabilities.** `capabilities` is a whitelist that applies to everyone, the owner included:
+a capability that is not listed is refused. Each one covers these calls:
+
+| Capability | `pt` calls | Starter rule |
+|---|---|---|
+| `llm.chat` | `addMessage` | everyone except anonymous |
+| `llm.search` | `searchDocuments`, `searchImagesInCollection` | everyone except anonymous |
+| `llm.media` | `generateImage`, `generateVoice`, `diarizeAudio`, `sttStreamToken` | everyone except anonymous |
+| `chat.read` | `getChatMessages` | everyone |
+| `docs.read`, `docs.download` | `getDocumentText`, `listDirectory`, `downloadDocuments` | everyone |
+| `docs.write` | `saveDocument`, `uploadFiles`, `deleteDocuments`, `setDocumentStatus` | owner and members |
+| `members.read` | `getChatMembers`, `getUserRole` | everyone except anonymous |
+| `tools.direct` | `callToolDirect` | owner and members |
+| `notify` | `sendNotification`, `sendNotificationToUsers` | owner and members |
+| `chat.admin` | `renameChat` | owner and members |
+| `share.manage` | `pt.share.invite`, `members`, `revoke` | owner, and the `manager` role |
+
+`tools.direct`, `notify` and `chat.admin` are refused to guests and anonymous visitors whatever
+the manifest says. A manifest can only narrow what the person's platform role, the group and
+the link already allow: it cannot switch the AI on for a link that has it off.
+
+**Switching the AI off per kind of visitor.** Change the gate of `llm.chat` (and `llm.search`,
+`llm.media` when the app uses them):
+
+```json
+"llm.chat": { "auth.type": { "_neq": "anonymous" } }
+"llm.chat": { "auth.type": { "_in": ["owner", "member", "registered"] } }
+"llm.chat": { "auth.role": "manager" }
+"llm.chat": true
+```
+
+The first is the starter's rule; the second also refuses guests; the third keeps the AI for
+managers; the last allows everyone the link allows. An app whose anonymous visitors must
+talk to the agent needs the last form, and the link must have the AI on. A refused call
+rejects with an error, so read `(await pt.getAccess()).llm` first and hide the AI controls
+when it is false.
+
+**Data.** The starter's `data` section has one entry, `*`, for every collection: everyone on
+the link reads; signed-in people add rows and change or delete their own (`row.creator_user_id`
+equals `$auth.id`); owner and members change any row; an anonymous visitor writes only in a
+chat of their own (`share.mode` `sub_chat`). A collection that needs other rules gets its own
+entry (`"data": { "ticket": { "read": [...], "create": [...] } }`), which replaces `*` for it;
+an operation the entry leaves out is refused. A row the reader may not see is left out of
+`pt.list()` and reads as not found, never as an error.
+
+**Who the user is.** Use `pt.getAccess()`, which every visitor may call, and not
+`pt.getChatMembers()`, which the starter refuses to anonymous visitors:
+
+```javascript
+const access = await pt.getAccess();
+// { principalType, role, mode, llm, llmDeniedReason, shareId, canInvite, user: { id, name, email } }
+if (access.role === 'manager') showManagerView(); else showClientView();
+```
+
+**The Share button.** Every starter has one. It opens PrimeThink's share dialog with
+`pt.share.openDialog()`, and shows only when that function exists and the caller is the owner
+or holds a role that may invite. Keep both checks when moving it: a PrimeThink without the
+dialog has no `pt.share.openDialog`, and calling it there throws.
+
+```javascript
+const canOpen = typeof pt.getAccess === 'function' && pt.share && typeof pt.share.openDialog === 'function';
+if (canOpen) {
+  const access = await pt.getAccess();
+  if (access.principalType === 'owner' || access.canInvite.length > 0) {
+    shareButton.hidden = false;
+    shareButton.onclick = () => pt.share.openDialog();
+  }
+}
+```
+
+**Changing the manifest.** Keep `manifest_version: 1`, set `name`, and update the `tests` at
+the end with the rules: each one states who may or may not do what. A manifest that does not
+validate is not saved, and an app whose manifest is invalid refuses its data and gated calls
+until the file is fixed, so read the error (it names the JSON pointer) and fix the file.
+
 ### Live App Rules
 
 - **An app is a focused operational loop, not a route count.** Start from the user's primary job and shortest successful path. A stateful single-workspace app is a valid app. Use tabs, routes, persistent navigation, or a sidebar only when genuinely distinct, repeatedly accessed workflows require them. Never invent destinations, dashboards, or summary panels merely to make the result look app-like or expose behavior to tests.
