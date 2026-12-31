@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 const PALETTE = /\b(?:[a-z-]+:)*(?:bg|text|border|ring|outline|fill|stroke|divide|shadow|from|via|to|accent|caret|decoration)-(?:(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}|white|black)\b/g;
 
-for (const file of ['Table.jsx', 'Modal.jsx']) {
+for (const file of ['Table.jsx', 'Modal.jsx', 'ShareButton.jsx']) {
   test(`${file} uses no palette colour and no dark: variant`, () => {
     // Comments may name the rule ("never with a `dark:` variant"); only code counts.
     const src = readFileSync(new URL(`../src/components/${file}`, import.meta.url), 'utf8')

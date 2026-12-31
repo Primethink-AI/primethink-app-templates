@@ -38,6 +38,16 @@
       }
     }
   </script>
+  <style>
+    /* Share button. Move or restyle it with the rest of the app. */
+    .pt-share {
+      position: fixed; top: 12px; right: 12px; z-index: 50;
+      padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 8px;
+      background: #fff; color: #111827; font: 500 14px/1.4 system-ui, sans-serif; cursor: pointer;
+    }
+    .pt-share[hidden] { display: none; }
+    .dark .pt-share { border-color: #4b5563; background: #1f2937; color: #fff; }
+  </style>
 </head>
 <body>
   <div id="root"></div>
@@ -49,10 +59,28 @@
 
     // HTM is available when JSX-like templates are useful without a build step.
     const html = htm.bind(React.createElement);
-    void html;
+
+    // Share button: shown to the people who may share this app, where PrimeThink
+    // has the share dialog. It stays hidden everywhere else, and for visitors.
+    function ShareButton() {
+      const [visible, setVisible] = React.useState(false);
+      React.useEffect(() => {
+        const pt = window.pt;
+        if (!pt || !pt.share || typeof pt.share.openDialog !== 'function' ||
+            typeof pt.getAccess !== 'function') return undefined;
+        let mounted = true;
+        pt.getAccess().then((access) => {
+          const invites = access && access.canInvite && access.canInvite.length > 0;
+          if (mounted && access && (access.principalType === 'owner' || invites)) setVisible(true);
+        }).catch(() => {});
+        return () => { mounted = false; };
+      }, []);
+      if (!visible) return null;
+      return html`<button type="button" className="pt-share" onClick=${() => window.pt.share.openDialog()}>Share</button>`;
+    }
 
     function App() {
-      return null;
+      return html`<${ShareButton} />`;
     }
 
     class RootErrorBoundary extends React.Component {

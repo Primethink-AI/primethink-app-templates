@@ -1,6 +1,6 @@
 # PrimeThink Live App templates
 
-Six intentionally blank starter configurations for PrimeThink Live Apps. Every template renders an empty page/root and avoids sample interfaces, entities, application patterns, colors, layout, and content. This gives developers and app-generating LLMs a neutral canvas while preserving only the selected stack and PrimeThink deployment wiring.
+Six intentionally blank starter configurations for PrimeThink Live Apps. Every template renders an empty page/root with only a Share button, and avoids sample interfaces, entities, application patterns, colors, layout, and content. This gives developers and app-generating LLMs a neutral canvas while preserving only the selected stack and PrimeThink deployment wiring.
 
 | Template | Framework | Tailwind | Flowbite | Build step | Deploy as |
 |---|---|---:|---:|---|---|
@@ -38,11 +38,15 @@ Versions were checked against npm and official setup documentation on 2026-08-13
 
 ## Shared conventions
 
-- Each starter is deliberately visually and behaviorally empty; create the application from scratch.
+- Each starter is deliberately visually and behaviorally empty apart from its Share button; create the application from scratch.
 - Selected framework and dependency wiring remains available without example component markup.
 - `window.pt` is injected and initialized by PrimeThink; do not import `primethink.js` or call `pt.init()`.
 - Theme-capable starters retain the host-controlled class bridge and `pt:theme` listener.
 - Persistent application data should use Chat DB, never `localStorage`.
+- Every starter ships the same sharing manifest (`manifest.json`, or `public/manifest.json` in the compiled starter): roles `manager` and `client`, no AI for anonymous visitors, and only the owner and managers invite people. Each starter's README explains the rules.
+- Every starter has a Share button that calls `pt.share.openDialog()`. It shows only for people who may share, and stays hidden where PrimeThink has no share dialog.
 - Deployed files remain flat and use relative asset URLs where a build is required.
 
 Read the selected template's README for its runtime, build, and deployment model.
+
+`node scripts/check-template-drift.mjs` (from the repository root) fails when a starter's theme bridge, sharing manifest or Share button drifts from the others.
